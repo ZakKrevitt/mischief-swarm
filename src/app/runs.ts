@@ -159,3 +159,40 @@ export class RunStore {
 function round(usd: number): number {
   return Math.round(usd * 10_000) / 10_000;
 }
+
+/**
+ * After a restart, nothing is generating any more: the process that was waiting on those
+ * jobs is gone. Mark them failed so the page stops polling and the run can be finished again.
+ * A queued clip was never sent, so it is free. A generating clip or finish may have been
+ * submitted, so it keeps its estimate in the bill and says to check openrouter.ai/activity.
+ */
+export async function recoverInterrupted(store: RunStore): Promise<string[]> {
+  const fixed: string[] = [];
+  const note = "Interrupted by a server restart. It may still have been billed: check openrouter.ai/activity.";
+  for (const run of await store.list()) {
+    let changed = false;
+    for (const clip of run.clips) {
+      if (clip.status === "queued") {
+        clip.status = "failed";
+        clip.error = "Not sent: the server restarted first.";
+        changed = true;
+      } else if (clip.status === "generating") {
+        clip.status = "failed";
+        clip.costUsd ??= null;
+        clip.error = note;
+        changed = true;
+      }
+    }
+    if (run.finish?.status === "generating") {
+      run.finish.status = "failed";
+      run.finish.costUsd ??= null;
+      run.finish.error = note;
+      changed = true;
+    }
+    if (changed) {
+      await store.save(run);
+      fixed.push(run.id);
+    }
+  }
+  return fixed;
+}

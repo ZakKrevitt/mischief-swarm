@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBudget, MischiefError, type MischiefRequest, type MischiefResult } from "../src/mischief.ts";
 import { MOVES, promptFor } from "../src/app/moves.ts";
-import { RunStore, billUsd, isSettled } from "../src/app/runs.ts";
+import { RunStore, billUsd, isSettled, recoverInterrupted } from "../src/app/runs.ts";
 import { CONCURRENCY, estimateSwarmUsd, startFinish, startSwarm, star } from "../src/app/swarm.ts";
 
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
@@ -257,5 +257,34 @@ test("failures release or keep their budget hold the way OpenRouter bills them",
     } finally {
       await cleanup();
     }
+  }
+});
+
+test("after a restart, clips and finishes left generating are settled as failed", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: createBudget(), generate: fakeGenerate().fn });
+    await done;
+    run.clips[0]!.status = "queued";
+    run.clips[0]!.costUsd = undefined;
+    run.clips[1]!.status = "generating";
+    run.clips[1]!.costUsd = undefined;
+    run.starred = "orbit";
+    run.finish = { model: "m", moveId: "orbit", prompt: "p", status: "generating", duration: 5, resolution: "720p", estimatedCostUsd: 0.756, jobId: "sd" };
+    await store.save(run);
+
+    const fresh = new RunStore(store.root); // a new process reads run.json from disk
+    assert.deepEqual(await recoverInterrupted(fresh), [run.id]);
+    const after = (await fresh.get(run.id))!;
+    assert.ok(isSettled(after));
+    assert.equal(after.clips[0]!.status, "failed");
+    assert.match(after.clips[1]!.error!, /openrouter\.ai\/activity/);
+    assert.equal(after.finish!.status, "failed");
+    // The queued clip was never sent (free); the generating ones may have been billed.
+    assert.equal(billUsd(after).clipsUsd, Math.round((0.016 * 6 + 0.015) * 10_000) / 10_000);
+    assert.equal(billUsd(after).finishUsd, 0.756);
+    assert.deepEqual(await recoverInterrupted(fresh), []);
+  } finally {
+    await cleanup();
   }
 });
