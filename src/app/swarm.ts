@@ -15,6 +15,7 @@ import {
   mapWithConcurrency,
   MischiefError,
   shouldStopBatch,
+  createBatchGuard,
   validateRequest,
   type ClientOptions,
   type Duration,
@@ -135,7 +136,9 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
   // writes the same state, and the page reads the live run from memory meanwhile.
   const saveOrLog = () => save().catch((err) => logSaveError(run, err));
 
-  // A bad key, no credits or no access fails every later submit the same way: stop there.
+  // Stop the batch on a bad key, no credits or no access (every later submit would fail the
+  // same way), or after repeated server errors at submit, each of which may have been billed.
+  const guard = createBatchGuard();
   let stopped: string | null = null;
   await mapWithConcurrency(run.clips, CONCURRENCY, async (clip) => {
     if (stopped) {
@@ -178,6 +181,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
           },
         },
       );
+      guard.succeeded();
       // Record the charge before writing the file, so a failed write still shows what was billed.
       hold.settle(result.costUsd);
       clip.jobId = result.job.id;
@@ -193,7 +197,11 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       const outcome = recordFailure(clip, err, hold);
       clip.status = "failed";
       clip.error = failureMessage(err, outcome);
-      if (shouldStopBatch(err)) stopped ??= (err as Error).message;
+      if (guard.failed(err)) {
+        stopped ??= shouldStopBatch(err)
+          ? (err as Error).message
+          : "OpenRouter kept failing at submit, so the rest were held back rather than risk paying for more failures.";
+      }
     }
     await saveOrLog();
   });

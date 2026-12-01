@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   MischiefError,
   billingOutcome,
+  createBatchGuard,
   createBudget,
   download,
   generate,
@@ -155,4 +156,57 @@ test("a lookalike host does not get the key", async () => {
   const calls = fake(() => new Response(new Uint8Array([1])));
   await download({ id: ID, polling_url: "/x", status: "completed", unsigned_urls: ["https://evilopenrouter.ai/x"] }, fast);
   assert.equal(calls[0]!.auth, null);
+});
+
+test("the batch guard stops after 3 server errors on submit in a row, since each may be billed", async () => {
+  fake(({ method }) => (method === "POST" ? new Response("bad gateway", { status: 502 }) : pending()));
+  const serverError = await failure(generate({ image: PNG, prompt: "drift" }, fast));
+  assert.equal(serverError.phase, "submit");
+  assert.equal(shouldStopBatch(serverError), false, "one 5xx alone does not stop a batch");
+
+  const guard = createBatchGuard();
+  assert.equal(guard.failed(serverError), false);
+  assert.equal(guard.failed(serverError), false);
+  guard.succeeded(); // a success breaks the run
+  assert.equal(guard.failed(serverError), false);
+  assert.equal(guard.failed(serverError), false);
+  assert.equal(guard.failed(serverError), true, "third in a row stops");
+  guard.succeeded();
+  assert.equal(guard.stopped, true, "once stopped, stays stopped");
+});
+
+test("the batch guard counts network errors, ignores free failures, and stops at once on a bad key", async () => {
+  fake(({ method }) => {
+    if (method === "POST") throw new TypeError("fetch failed");
+    return pending();
+  });
+  const network = await failure(generate({ image: PNG, prompt: "drift" }, fast));
+  const guard = createBatchGuard({ serverErrorsInRow: 2 });
+  assert.equal(guard.failed(network), false);
+  // A 400 or a job that ended failed is not billed and says nothing about an outage: it neither counts nor resets.
+  assert.equal(guard.failed(new MischiefError("bad duration", 400, undefined, undefined, "submit")), false);
+  assert.equal(guard.failed(new MischiefError("provider error", undefined, undefined, { id: ID, polling_url: "/x", status: "failed" }, "job")), false);
+  assert.equal(guard.failed(network), true);
+
+  const keyGuard = createBatchGuard();
+  assert.equal(keyGuard.failed(new MischiefError("no auth", 401, undefined, undefined, "submit")), true);
+  assert.throws(() => createBatchGuard({ serverErrorsInRow: 0 }), /whole number/);
+});
+
+test("the batch guard also stops an on-and-off outage and a 429 storm", () => {
+  const serverError = new MischiefError("bad gateway", 502, undefined, undefined, "submit");
+  const guard = createBatchGuard();
+  // Fail, fail, succeed never trips "in a row", so the total cap stops it at the 5th billable failure.
+  const pattern = [false, false, true, false, false, true, false];
+  const stops = pattern.map((ok) => (ok ? (guard.succeeded(), false) : guard.failed(serverError)));
+  assert.deepEqual(stops, [false, false, false, false, false, false, true]);
+
+  const rateLimited = new MischiefError("rate limited", 429, undefined, undefined, "submit");
+  const rl = createBatchGuard();
+  assert.equal(rl.failed(rateLimited), false);
+  assert.equal(rl.failed(rateLimited), false);
+  assert.equal(rl.failed(rateLimited), true, "3 rate limits in a row stop the batch");
+  const free = createBatchGuard({ mayBeBilledTotal: 1 });
+  assert.equal(free.failed(rateLimited), false, "a 429 is free, so it does not count toward the billable total");
+  assert.throws(() => createBatchGuard({ mayBeBilledTotal: 0 }), /mayBeBilledTotal/);
 });
