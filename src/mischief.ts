@@ -121,7 +121,7 @@ export type Phase = "prepare" | "submit" | "poll" | "job" | "download";
  * (https://openrouter.ai/docs/api_reference/videos.md#billing):
  *
  *   not_billed      nothing reached OpenRouter, a 4xx on submit, or the job ended
- *                   failed, cancelled or expired (the hold is usually released)
+ *                   failed, cancelled or expired (OpenRouter usually releases its hold)
  *   may_be_billed   a 5xx or network error on submit (the job may have started),
  *                   a poll timeout or poll error (the job may still finish), or a
  *                   download failure after the job completed (it was billed)
