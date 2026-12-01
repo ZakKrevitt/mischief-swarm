@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mischief swarm</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..700&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="name" href="/">mischief swarm</a>
+    <span class="mode" id="mode" hidden></span>
+    <span class="spend" id="spend" aria-live="polite"></span>
+  </header>
+
+  <main class="layout">
+    <form class="panel" id="form" novalidate>
+      <h1>Eight camera moves on one image</h1>
+      <p class="lede">Each clip keeps the same start frame and changes only the camera, so you can pick the move before paying for a final take.</p>
+
+      <div class="field">
+        <span class="label" id="image-label">Start image</span>
+        <label class="drop" id="drop" for="file">
+          <span class="drop-text" id="drop-text">Choose or drop an image. It is cropped to 16:9.</span>
+        </label>
+        <input type="file" id="file" accept="image/jpeg,image/png,image/webp" aria-labelledby="image-label" class="visually-hidden">
+        <button type="button" class="link" id="sample">Use the sample image</button>
+        <p class="error" id="image-error" hidden></p>
+      </div>
+
+      <div class="field">
+        <label class="label" for="note">What should move <span class="hint">optional</span></label>
+        <textarea id="note" rows="3" maxlength="400" placeholder="The goat chews, the robot on the ladder reaches for a plum, birds cross the sky"></textarea>
+        <p class="help">Added to every clip after the camera move. Describe motion, not what the picture shows.</p>
+      </div>
+
+      <fieldset class="field">
+        <legend class="label">Length</legend>
+        <div class="segmented" id="duration"></div>
+      </fieldset>
+
+      <fieldset class="field">
+        <legend class="label">Quality</legend>
+        <div class="segmented" id="resolution"></div>
+      </fieldset>
+
+      <div class="actions">
+        <button type="submit" class="primary" id="run">Run 8 camera moves</button>
+        <p class="error" id="run-error" role="alert" hidden></p>
+      </div>
+
+      <div class="field runs" id="runs-field" hidden>
+        <label class="label" for="runs">Earlier runs</label>
+        <select id="runs"></select>
+      </div>
+    </form>
+
+    <section class="sheet" aria-labelledby="sheet-title">
+      <div class="sheet-head">
+        <h2 id="sheet-title">Contact sheet</h2>
+        <p class="bill" id="bill" aria-live="polite"></p>
+      </div>
+      <p class="scene-note" id="scene-note" hidden></p>
+      <ol class="frames" id="frames"></ol>
+
+      <div class="finish" id="finish" hidden>
+        <div class="finish-copy">
+          <h2>Final take</h2>
+          <p id="finish-text"></p>
+        </div>
+        <button type="button" class="primary" id="finish-button"></button>
+        <p class="error" id="finish-error" role="alert" hidden></p>
+        <figure class="final" id="final" hidden>
+          <video id="final-video" controls loop muted playsinline></video>
+          <figcaption id="final-caption"></figcaption>
+        </figure>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title">Spend past the limit?</h2>
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="secondary">Cancel</button>
+        <button value="ok" class="primary" id="confirm-ok">Spend and run</button>
+      </div>
+    </form>
+  </dialog>
+
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+    <symbol id="star" viewBox="0 0 24 24"><path d="M12 3.2l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6-4.5-4.2 6.1-.7z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+  </svg>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "name": "mischief-swarm",
+  "version": "0.1.0",
+  "description": "One start image, eight camera moves, a contact sheet with the bill on every clip. Built on tbc/mischief-1 via OpenRouter.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20.12" },
+  "scripts": {
+    "dev": "tsx src/app/main.ts",
+    "dev:mock": "tsx src/app/main.ts --mock",
+    "test-run": "tsx scripts/test-run.ts",
+    "contact-sheet": "tsx scripts/contact-sheet.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check-keys": "bash scripts/check-keys.sh",
+    "prepare": "git config core.hooksPath .githooks || true"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
