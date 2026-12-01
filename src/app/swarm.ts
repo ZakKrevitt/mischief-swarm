@@ -28,9 +28,9 @@ import { MOVES, promptFor, type CameraMove } from "./moves.ts";
 import { newRunId, type Run, type RunStore } from "./runs.ts";
 import {
   SEEDANCE_DURATION,
-  SEEDANCE_MODEL,
   SEEDANCE_RESOLUTION,
   estimateSeedanceUsd,
+  seedanceModel,
   finishInSeedance,
   type SeedanceRequest,
   type SeedanceResult,
@@ -147,6 +147,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Prom
           },
         },
       );
+      // Record the charge before writing the file, so a failed write still shows what was billed.
       hold.settle(result.costUsd);
       clip.jobId = result.job.id;
       clip.costUsd = result.costUsd;
@@ -204,10 +205,14 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
   const clip = run.clips.find((c) => c.moveId === run.starred);
   if (!clip || clip.status !== "done") throw new MischiefError("The starred clip has not finished.");
 
-  const model = deps.model ?? SEEDANCE_MODEL;
+  const model = deps.model ?? seedanceModel();
   const estimate = estimateSeedanceUsd(model, SEEDANCE_DURATION, SEEDANCE_RESOLUTION);
   await deps.budget.approve(estimate);
   const hold = deps.budget.reserve(estimate);
+
+  // Keep an earlier finish (its take and its charge) instead of replacing it.
+  if (run.finish) run.pastFinishes = [...(run.pastFinishes ?? []), run.finish];
+  const attempt = (run.pastFinishes?.length ?? 0) + 1;
 
   run.finish = {
     model,
@@ -249,8 +254,9 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
       finish.jobId = result.job.id;
       finish.costUsd = result.costUsd;
       finish.wallTimeMs = result.wallTimeMs;
+      await deps.store.save(run);
       if (result.video.byteLength > 0) {
-        finish.file = `final-${clip.moveId}.mp4`;
+        finish.file = `final-${clip.moveId}-${attempt}.mp4`;
         await writeFile(join(dir, finish.file), result.video);
       }
       finish.status = "done";

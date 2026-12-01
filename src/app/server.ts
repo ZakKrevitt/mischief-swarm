@@ -34,7 +34,7 @@ import {
 import { MOVES } from "./moves.ts";
 import { RunStore, billUsd, isSettled, type Run } from "./runs.ts";
 import { CONCURRENCY, estimateSwarmUsd, startFinish, startSwarm, star, type FinishFn, type GenerateFn } from "./swarm.ts";
-import { SEEDANCE_DURATION, SEEDANCE_MODEL, SEEDANCE_RESOLUTION, estimateSeedanceUsd } from "./seedance.ts";
+import { SEEDANCE_DURATION, SEEDANCE_RESOLUTION, estimateSeedanceUsd, seedanceModel } from "./seedance.ts";
 
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "public");
 const MAX_BODY = 20 * 1024 * 1024;
@@ -58,9 +58,10 @@ export function createApp(opts: ServerOptions = {}) {
   const hardStop = opts.hardStopUsd ?? 20;
   // One guard for the life of the server: every swarm and finish counts toward it.
   let confirmNext = false;
+  // Mock mode spends nothing, so it gets no spend limits; the page still shows what runs would cost.
   const budget = createBudget({
-    confirmAboveUsd: confirmAbove,
-    hardStopUsd: hardStop,
+    confirmAboveUsd: opts.mock ? Infinity : confirmAbove,
+    hardStopUsd: opts.mock ? Infinity : hardStop,
     confirm: () => {
       if (confirmNext) return true;
       throw new NeedsConfirm();
@@ -88,7 +89,7 @@ export function createApp(opts: ServerOptions = {}) {
         pricePerSecondUsd: PRICE_PER_SECOND_USD,
         concurrency: CONCURRENCY,
         seedance: {
-          model: SEEDANCE_MODEL,
+          model: seedanceModel(),
           duration: SEEDANCE_DURATION,
           resolution: SEEDANCE_RESOLUTION,
           estimatedUsd: estimateSeedanceUsd(),

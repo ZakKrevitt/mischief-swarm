@@ -8,10 +8,11 @@
  */
 
 import { existsSync } from "node:fs";
-import { createApp } from "./server.ts";
-import { mockFinish, mockGenerate } from "./mock.ts";
 
+// Load .env before the app modules, so anything they read from the environment sees it.
 if (existsSync(".env")) process.loadEnvFile(".env");
+const { createApp } = await import("./server.ts");
+const { mockFinish, mockGenerate } = await import("./mock.ts");
 
 const mock = process.argv.includes("--mock") || process.env.MISCHIEF_MOCK === "1";
 if (!mock && !process.env.OPENROUTER_API_KEY) {

@@ -61,7 +61,10 @@ export interface Run {
   mock: boolean;
   clips: Clip[];
   starred: string | null;
+  /** The latest Seedance finish. */
   finish?: Finish;
+  /** Earlier finishes, oldest first. Kept so their takes and charges are never lost. */
+  pastFinishes?: Finish[];
 }
 
 /** A run is finished when no clip is still waiting or generating. */
@@ -69,26 +72,25 @@ export function isSettled(run: Run): boolean {
   return run.clips.every((c) => c.status === "done" || c.status === "failed");
 }
 
-/** What the run has cost so far: reported cost where known, the estimate otherwise. */
+/**
+ * What the run has cost so far. A job OpenRouter accepted is counted even if it failed
+ * afterwards (a failed download, a provider error), because it may have been billed:
+ * the reported cost when there is one, the estimate otherwise. Rejected submits have no
+ * job id and are free, so they are left out.
+ */
 export function billUsd(run: Run): { clipsUsd: number; finishUsd: number; totalUsd: number; estimated: boolean } {
   let estimated = false;
-  let clipsUsd = 0;
-  for (const c of run.clips) {
-    if (c.status !== "done") continue;
-    if (typeof c.costUsd === "number") clipsUsd += c.costUsd;
-    else {
-      clipsUsd += c.estimatedCostUsd;
-      estimated = true;
+  const charge = (item: { status: string; jobId?: string; costUsd?: number | null; estimatedCostUsd: number }): number => {
+    if (item.status === "done" || ((item.status === "failed" || item.status === "generating") && item.jobId)) {
+      if (typeof item.costUsd === "number") return item.costUsd;
+      if (item.status !== "generating") estimated = true;
+      return item.status === "generating" ? 0 : item.estimatedCostUsd;
     }
-  }
-  let finishUsd = 0;
-  if (run.finish?.status === "done") {
-    if (typeof run.finish.costUsd === "number") finishUsd = run.finish.costUsd;
-    else {
-      finishUsd = run.finish.estimatedCostUsd;
-      estimated = true;
-    }
-  }
+    return 0;
+  };
+  const clipsUsd = run.clips.reduce((sum, c) => sum + charge(c), 0);
+  const finishes = [...(run.pastFinishes ?? []), ...(run.finish ? [run.finish] : [])];
+  const finishUsd = finishes.reduce((sum, f) => sum + charge(f), 0);
   return { clipsUsd: round(clipsUsd), finishUsd: round(finishUsd), totalUsd: round(clipsUsd + finishUsd), estimated };
 }
 

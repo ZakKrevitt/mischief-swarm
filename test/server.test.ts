@@ -8,6 +8,9 @@ import type { AddressInfo } from "node:net";
 import { createApp, type ServerOptions } from "../src/app/server.ts";
 import type { MischiefRequest, MischiefResult } from "../src/mischief.ts";
 
+// generate() is faked, so this key is never sent anywhere; real mode just needs one to be set.
+process.env.OPENROUTER_API_KEY ||= "test-key";
+
 const JPEG_DATA_URL = `data:image/jpeg;base64,${Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2]).toString("base64")}`;
 
 const generate = async (req: MischiefRequest): Promise<MischiefResult> => ({
@@ -92,7 +95,7 @@ test("bad requests get a clear 400 and paths cannot escape", async () => {
 });
 
 test("above the confirm line the page must confirm, and the hard stop holds", async () => {
-  await withServer({ confirmAboveUsd: 0.1, hardStopUsd: 0.2 }, async (base) => {
+  await withServer({ mock: false, confirmAboveUsd: 0.1, hardStopUsd: 0.2 }, async (base) => {
     const first = await post(`${base}/api/runs`, { image: JPEG_DATA_URL });
     assert.equal(first.status, 409);
     assert.equal((await first.json()).needsConfirm, true);
@@ -117,4 +120,14 @@ test("without a key, real mode refuses to run and says how to fix it", async () 
   } finally {
     if (saved !== undefined) process.env.OPENROUTER_API_KEY = saved;
   }
+});
+
+test("mock mode has no spend limits, since it spends nothing", async () => {
+  await withServer({ mock: true, confirmAboveUsd: 0.1, hardStopUsd: 0.2 }, async (base) => {
+    for (let i = 0; i < 3; i++) {
+      const res = await post(`${base}/api/runs`, { image: JPEG_DATA_URL });
+      assert.equal(res.status, 201);
+      await settled(base, (await res.json()).id);
+    }
+  });
 });

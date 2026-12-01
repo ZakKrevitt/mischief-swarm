@@ -39,11 +39,11 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 4. Each clip moves `queued -> generating -> done | failed`, and `run.json` is saved after every change. The page polls `GET /api/runs/:id` every 2 s.
 5. A failed clip is shown with its error and is never retried automatically.
 6. Starring (`POST /api/runs/:id/star`) only changes state. Only "Finish in Seedance" spends.
-7. `POST /api/runs/:id/finish` sends the start frame and the starred clip's prompt to Seedance at 720p, 5 s, 16:9. Same API, same poll and download. The finish has its own state: `generating -> done | failed`.
+7. `POST /api/runs/:id/finish` sends the start frame and the starred clip's prompt to Seedance at 720p, 5 s, 16:9. Same API, same poll and download. The finish has its own state: `generating -> done | failed`. Finishing again moves the last finish to `pastFinishes` and writes `final-<move>-<n>.mp4`, so no paid take or charge is lost.
 
 ## Seedance
 
-- Model: `bytedance/seedance-2.0` by default; set `SEEDANCE_MODEL` in `.env` to use `-fast`, `-mini`, `2.5` or `2.5-flash`.
+- Model: `bytedance/seedance-2.0` by default; set `SEEDANCE_MODEL` in `.env` (read when a finish starts, not at import) to use `-fast`, `-mini`, `2.5` or `2.5-flash`.
 - Priced per video token, not per second. The estimate uses width x height x 24 x seconds / 1024 tokens, which is about $0.76 for 5 s at 720p on seedance-2.0. The page labels it "about"; the real `usage.cost` replaces it when the job finishes.
 - Seedance takes minutes, not seconds, so it polls every 10 s with a 20 minute timeout.
 
@@ -51,7 +51,8 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 
 - Every submit is a paid generation. Never retry a submit automatically.
 - Choosing is not doing: options and the star only change state; only the two labelled buttons spend, and both show the price.
-- Show the cost and wall time of every clip, the run total, and the session spend.
+- Show the cost and wall time of every clip, the run total, and the session spend. The run total counts every job OpenRouter accepted, including ones that failed afterwards (estimate when no cost came back); rejected submits are free and left out.
+- Mock mode has no spend limits: it spends nothing, and the page shows what the run would have cost.
 - The key comes from `OPENROUTER_API_KEY` in `.env`. Mock mode needs no key.
 - `src/mischief.ts` is shared. Change it in mischief-template first, then copy it here.
 

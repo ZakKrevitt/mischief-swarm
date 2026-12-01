@@ -86,7 +86,8 @@ test("a failed clip is recorded, not retried, and the rest still finish", async 
     assert.match(failed[0]!.error!, /provider error/);
     // The failed job was accepted (it has a job id), so its estimate stays held.
     assert.equal(budget.spentUsd, 0.016 * 7 + 0.015);
-    assert.equal(billUsd(run).clipsUsd, 0.112);
+    // It may have been billed, so the run total counts its estimate too.
+    assert.deepEqual(billUsd(run), { clipsUsd: 0.127, finishUsd: 0, totalUsd: 0.127, estimated: true });
   } finally {
     await cleanup();
   }
@@ -157,8 +158,16 @@ test("starring needs a finished clip; Seedance finishes the starred one", async 
     assert.equal(finishCalls[0].prompt, promptFor(MOVES.find((m) => m.id === "orbit")!, "leaves sway"));
     assert.equal(finishCalls[0].image, join(store.dir(run.id), "start.jpg"));
     assert.equal(run.finish?.status, "done");
-    assert.ok(existsSync(join(store.dir(run.id), "final-orbit.mp4")));
+    assert.ok(existsSync(join(store.dir(run.id), "final-orbit-1.mp4")));
     assert.equal(billUsd(run).finishUsd, 0.7);
+
+    // A second final keeps the first take and both charges.
+    const again = await startFinish(run, { store, budget, finish });
+    await again.done;
+    assert.equal(run.pastFinishes?.length, 1);
+    assert.ok(existsSync(join(store.dir(run.id), "final-orbit-1.mp4")));
+    assert.ok(existsSync(join(store.dir(run.id), "final-orbit-2.mp4")));
+    assert.equal(billUsd(run).finishUsd, 1.4);
 
     await star(run, null, store);
     assert.equal(run.starred, null);
@@ -194,6 +203,25 @@ test("run ids cannot escape the runs folder", async () => {
   try {
     assert.throws(() => store.dir("../../etc"), /Bad run id/);
     assert.equal(await store.get("../x"), undefined);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("an accepted clip that fails later still counts in the bill; a rejected one does not", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: createBudget(), generate: fakeGenerate().fn });
+    await done;
+    run.clips[0]!.status = "failed"; // accepted (has a job id), cost reported
+    run.clips[1]!.status = "failed"; // accepted, cost unknown
+    run.clips[1]!.costUsd = null;
+    run.clips[2]!.status = "failed"; // rejected at submit: free
+    delete run.clips[2]!.jobId;
+    run.clips[2]!.costUsd = undefined;
+    const bill = billUsd(run);
+    assert.equal(bill.clipsUsd, Math.round((0.016 * 6 + 0.015) * 10_000) / 10_000);
+    assert.equal(bill.estimated, true);
   } finally {
     await cleanup();
   }

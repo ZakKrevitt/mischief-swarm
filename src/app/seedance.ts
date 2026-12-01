@@ -21,7 +21,11 @@ import {
   type VideoJob,
 } from "../mischief.ts";
 
-export const SEEDANCE_MODEL = process.env.SEEDANCE_MODEL || "bytedance/seedance-2.0";
+export const DEFAULT_SEEDANCE_MODEL = "bytedance/seedance-2.0";
+/** Read at call time, so SEEDANCE_MODEL in .env works however the modules were loaded. */
+export function seedanceModel(): string {
+  return process.env.SEEDANCE_MODEL || DEFAULT_SEEDANCE_MODEL;
+}
 export const SEEDANCE_DURATION = 5;
 export const SEEDANCE_RESOLUTION = "720p";
 
@@ -36,8 +40,8 @@ const PRICE_PER_TOKEN: Record<string, number> = {
 
 const SIZES: Record<string, [number, number]> = { "480p": [854, 480], "720p": [1280, 720], "1080p": [1920, 1080] };
 
-export function estimateSeedanceUsd(model = SEEDANCE_MODEL, seconds = SEEDANCE_DURATION, resolution = SEEDANCE_RESOLUTION): number {
-  const price = PRICE_PER_TOKEN[model] ?? PRICE_PER_TOKEN["bytedance/seedance-2.0"]!;
+export function estimateSeedanceUsd(model = seedanceModel(), seconds = SEEDANCE_DURATION, resolution = SEEDANCE_RESOLUTION): number {
+  const price = PRICE_PER_TOKEN[model] ?? PRICE_PER_TOKEN[DEFAULT_SEEDANCE_MODEL]!;
   const [w, h] = SIZES[resolution] ?? SIZES["720p"]!;
   const tokens = (w * h * 24 * seconds) / 1024;
   return Math.round(tokens * price * 10_000) / 10_000;
@@ -54,7 +58,7 @@ export interface SeedanceRequest {
 
 export function seedanceBody(req: SeedanceRequest, imageUrl: string) {
   return {
-    model: req.model ?? SEEDANCE_MODEL,
+    model: req.model ?? seedanceModel(),
     prompt: req.prompt,
     duration: req.duration ?? SEEDANCE_DURATION,
     resolution: req.resolution ?? SEEDANCE_RESOLUTION,

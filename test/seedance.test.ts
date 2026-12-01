@@ -1,7 +1,7 @@
 // Offline tests for the Seedance finish. fetch is faked, so nothing is billed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { estimateSeedanceUsd, finishInSeedance, seedanceBody } from "../src/app/seedance.ts";
+import { estimateSeedanceUsd, finishInSeedance, seedanceBody, seedanceModel } from "../src/app/seedance.ts";
 
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
 
@@ -48,4 +48,17 @@ test("a rejected Seedance submit is not retried", async () => {
   }) as typeof fetch;
   await assert.rejects(finishInSeedance({ image: JPEG, prompt: "orbit" }, { apiKey: "k" }), /400.*bad duration/);
   assert.equal(posts, 1);
+});
+
+test("SEEDANCE_MODEL is read when it is used, not when the module loads", () => {
+  const saved = process.env.SEEDANCE_MODEL;
+  process.env.SEEDANCE_MODEL = "bytedance/seedance-2.0-fast";
+  try {
+    assert.equal(seedanceModel(), "bytedance/seedance-2.0-fast");
+    assert.equal(seedanceBody({ image: JPEG, prompt: "orbit" }, "data:,").model, "bytedance/seedance-2.0-fast");
+    assert.equal(estimateSeedanceUsd(), 0.6048);
+  } finally {
+    if (saved === undefined) delete process.env.SEEDANCE_MODEL;
+    else process.env.SEEDANCE_MODEL = saved;
+  }
 });

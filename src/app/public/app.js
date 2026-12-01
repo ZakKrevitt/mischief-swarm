@@ -289,7 +289,7 @@ function renderBill() {
   const slowest = Math.max(0, ...run.clips.map((c) => c.wallTimeMs ?? 0));
   const parts = [`${done} of ${run.clips.length} clips`];
   if (failed) parts.push(`${failed} failed`);
-  const total = run.bill.clipsUsd;
+  const total = run.bill.totalUsd;
   const money = run.mock ? `mock, would cost ${usd(total)}` : `${run.bill.estimated ? "about " : ""}${usd(total)}`;
   els.bill.replaceChildren();
   const strong = document.createElement("strong");
@@ -317,7 +317,7 @@ function renderFinish() {
   const generating = f?.status === "generating";
   els.finishButton.disabled = !starredClip || generating;
   els.finishButton.setAttribute("aria-busy", String(generating));
-  els.finishButton.textContent = generating ? "Finishing in Seedance…" : `${f?.status === "failed" ? "Try Seedance again" : "Finish in Seedance"} · ${price}`;
+  els.finishButton.textContent = generating ? "Finishing in Seedance…" : `${f?.status === "failed" ? "Try Seedance again" : f?.status === "done" ? "Make another final" : "Finish in Seedance"} · ${price}`;
 
   if (f?.status === "failed") {
     els.finishError.textContent = f.error ?? "Seedance failed.";
@@ -330,7 +330,8 @@ function renderFinish() {
     if (els.finalVideo.dataset.src !== src) { els.finalVideo.src = src; els.finalVideo.dataset.src = src; els.finalVideo.play().catch(() => {}); }
     const cost = run.mock ? "mock" : typeof f.costUsd === "number" ? usd(f.costUsd) : `about ${usd(f.estimatedCostUsd)}`;
     const label = run.clips.find((c) => c.moveId === f.moveId)?.label ?? f.moveId;
-    els.finalCaption.textContent = `${label} in ${f.model} · ${f.resolution} · ${f.duration} s · ${cost} · ${secs(f.wallTimeMs ?? 0)}`;
+    const earlier = (run.pastFinishes ?? []).filter((p) => p.file).length;
+    els.finalCaption.textContent = `${label} in ${f.model} · ${f.resolution} · ${f.duration} s · ${cost} · ${secs(f.wallTimeMs ?? 0)}${earlier ? ` · ${earlier} earlier ${earlier === 1 ? "take is" : "takes are"} kept in media/runs/${run.id}/` : ""}`;
   }
 }
 
