@@ -151,7 +151,16 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       return;
     }
     clip.status = "generating";
-    await save();
+    try {
+      await save();
+    } catch (err) {
+      // Nothing was sent yet: give the hold back rather than leave it open and the clip stuck.
+      hold.release();
+      clip.status = "failed";
+      clip.costUsd = 0;
+      clip.error = `Not sent: could not save the run (${(err as Error).message}).`;
+      return;
+    }
     try {
       const result = await generate(
         { image, prompt: clip.prompt, duration: run.duration, resolution: run.resolution, seed: run.seed },
@@ -243,7 +252,16 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
   };
   const finish = run.finish;
   run.writerPid = process.pid; // this process now owns the finish; see recoverInterrupted
-  await deps.store.save(run);
+  try {
+    await deps.store.save(run);
+  } catch (err) {
+    // Nothing was sent yet: give the hold back and say so, rather than leave it open.
+    hold.release();
+    finish.status = "failed";
+    finish.costUsd = 0;
+    finish.error = `Not sent: could not save the run (${(err as Error).message}).`;
+    throw err;
+  }
   deps.onChange?.(run);
 
   const call = deps.finish ?? finishInSeedance;
@@ -311,5 +329,7 @@ function recordFailure(item: { costUsd?: number | null }, err: unknown, hold: Re
 
 function failureMessage(err: unknown, outcome: FailureOutcome): string {
   const message = (err as Error)?.message ?? String(err);
-  return outcome === "unknown" ? `${message} It may still have been billed: check openrouter.ai/activity.` : message;
+  // The shared client already says so for some errors; say it once.
+  if (outcome !== "unknown" || message.includes("openrouter.ai/activity")) return message;
+  return `${message} It may still have been billed: check openrouter.ai/activity.`;
 }

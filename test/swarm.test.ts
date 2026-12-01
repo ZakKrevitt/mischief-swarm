@@ -369,3 +369,43 @@ test("a second swarm started while the first is queued counts the first, so no a
     await cleanup();
   }
 });
+
+test("the activity-page warning appears once, even when the client already gives it", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const generate = async (): Promise<MischiefResult> => {
+      throw new MischiefError("OpenRouter 502 on POST /api/v1/videos. The job may have started: check https://openrouter.ai/activity.", 502, undefined, undefined, "submit");
+    };
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg", moves: [MOVES[0]!] }, { store, budget: createBudget(), generate });
+    await done;
+    assert.equal(run.clips[0]!.error!.match(/openrouter\.ai\/activity/g)!.length, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("if the run cannot be saved before a submit, the clip is not sent and its hold goes back", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    let failed = false;
+    const realSave = store.save.bind(store);
+    store.save = (run) => {
+      if (!failed && run.clips[0]?.status === "generating") {
+        failed = true;
+        return Promise.reject(new Error("disk full"));
+      }
+      return realSave(run);
+    };
+    const budget = createBudget();
+    const fake = fakeGenerate();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg", moves: MOVES.slice(0, 2) }, { store, budget, generate: fake.fn });
+    await done;
+    assert.equal(run.clips[0]!.status, "failed");
+    assert.match(run.clips[0]!.error!, /Not sent: could not save the run \(disk full\)/);
+    assert.equal(run.clips[1]!.status, "done");
+    assert.equal(budget.spentUsd, run.clips[1]!.costUsd); // only the clip that ran
+    assert.equal(budget.committedUsd, 0);
+  } finally {
+    await cleanup();
+  }
+});
