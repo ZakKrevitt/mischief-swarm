@@ -197,7 +197,12 @@ test("a run written by another process (npm run test-run) keeps updating in the 
       await settled(base, id);
     });
     const file = join(dir, "runs", id, "run.json");
-    const onDisk = JSON.parse(await readFile(file, "utf8"));
+    // The API reports settled from memory; wait until the last save has reached the disk too.
+    let onDisk = JSON.parse(await readFile(file, "utf8"));
+    for (let i = 0; i < 100 && !onDisk.clips.every((c: any) => c.status === "done"); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      onDisk = JSON.parse(await readFile(file, "utf8"));
+    }
     onDisk.clips[0].status = "generating";
     await writeFile(file, JSON.stringify(onDisk));
     await withServer({ mediaRoot: dir }, async (base) => {
