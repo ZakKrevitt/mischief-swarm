@@ -369,3 +369,92 @@ test("a second swarm started while the first is queued counts the first, so no a
     await cleanup();
   }
 });
+
+test("the activity-page warning appears once, even when the client already gives it", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const generate = async (): Promise<MischiefResult> => {
+      throw new MischiefError("OpenRouter 502 on POST /api/v1/videos. The job may have started: check https://openrouter.ai/activity.", 502, undefined, undefined, "submit");
+    };
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg", moves: [MOVES[0]!] }, { store, budget: createBudget(), generate });
+    await done;
+    assert.equal(run.clips[0]!.error!.match(/openrouter\.ai\/activity/g)!.length, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("if the run cannot be saved before a submit, the clip is not sent and its hold goes back", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    let failed = false;
+    const realSave = store.save.bind(store);
+    store.save = (run) => {
+      if (!failed && run.clips[0]?.status === "generating") {
+        failed = true;
+        return Promise.reject(new Error("disk full"));
+      }
+      return realSave(run);
+    };
+    const budget = createBudget();
+    const fake = fakeGenerate();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg", moves: MOVES.slice(0, 2) }, { store, budget, generate: fake.fn });
+    await done;
+    assert.equal(run.clips[0]!.status, "failed");
+    assert.match(run.clips[0]!.error!, /Not sent: could not save the run \(disk full\)/);
+    assert.equal(run.clips[1]!.status, "done");
+    assert.equal(budget.spentUsd, run.clips[1]!.costUsd); // only the clip that ran
+    assert.equal(budget.committedUsd, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a failed save while a clip is generating is logged, not thrown, so the run still settles", async () => {
+  const { store, cleanup } = await tempStore();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (err: unknown) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  const realError = console.error;
+  console.error = () => {}; // the expected "Could not save run" lines
+  try {
+    const realSave = store.save.bind(store);
+    // Fail exactly the saves made from inside onUpdate (store.save is called synchronously there).
+    let inUpdate = false;
+    let failedSaves = 0;
+    store.save = (run) => (inUpdate ? (failedSaves++, Promise.reject(new Error("EIO"))) : realSave(run));
+    const update = (client: { onUpdate?: (job: any) => void } | undefined, id: string) => {
+      inUpdate = true;
+      try {
+        client?.onUpdate?.({ id, polling_url: "", status: "pending" });
+      } finally {
+        inUpdate = false;
+      }
+    };
+    const generate = async (req: MischiefRequest, client?: { onUpdate?: (job: any) => void }): Promise<MischiefResult> => {
+      update(client, `job-${req.prompt.length}`);
+      return fakeGenerate().fn(req);
+    };
+    const finish = async (_req: unknown, client?: { onUpdate?: (job: any) => void }) => {
+      update(client, "sd");
+      return { job: { id: "sd", polling_url: "", status: "completed" as const }, video: new Uint8Array([1]), costUsd: 0.75, estimatedCostUsd: 0.756, wallTimeMs: 1 };
+    };
+    const budget = createBudget();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate });
+    await done;
+    assert.ok(isSettled(run));
+    assert.equal(run.clips.filter((c) => c.status === "done").length, 8);
+    await star(run, "orbit", store);
+    const f = await startFinish(run, { store, budget, finish: finish as any });
+    await f.done;
+    assert.equal(run.finish!.status, "done");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(failedSaves, 9); // one per clip, one for the finish
+    assert.deepEqual(unhandled, []);
+    assert.equal(budget.committedUsd, 0);
+  } finally {
+    console.error = realError;
+    process.off("unhandledRejection", onUnhandled);
+    await cleanup();
+  }
+});

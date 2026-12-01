@@ -77,7 +77,14 @@ export async function submitSeedance(req: SeedanceRequest, opts: ClientOptions =
   const apiKey = opts.apiKey ?? process.env.OPENROUTER_API_KEY;
   if (!apiKey) throw new MischiefError("OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key.", undefined, undefined, undefined, "prepare");
   const url = new URL("/api/v1/videos", opts.baseUrl ?? OPENROUTER_BASE_URL);
-  const body = JSON.stringify(seedanceBody(req, await toImageUrl(req.image)));
+  let imageUrl: string;
+  try {
+    imageUrl = await toImageUrl(req.image);
+  } catch (err) {
+    // A missing or unreadable start frame: nothing was sent, so nothing was billed.
+    throw new MischiefError(`Could not read the start frame: ${(err as Error).message}`, undefined, undefined, undefined, "prepare", { cause: err });
+  }
+  const body = JSON.stringify(seedanceBody(req, imageUrl));
   let res: Response;
   try {
     res = await fetch(url, {

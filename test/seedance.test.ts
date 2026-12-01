@@ -63,3 +63,23 @@ test("SEEDANCE_MODEL is read when it is used, not when the module loads", () => 
     else process.env.SEEDANCE_MODEL = saved;
   }
 });
+
+test("an unreadable start frame is refused before anything is sent, so it counts as not billed", async () => {
+  const { billingOutcome, MischiefError } = await import("../src/mischief.ts");
+  const saved = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "test-key"; // nothing is sent: the frame fails first
+  let sent = false;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ((sent = true), new Response("{}"))) as typeof fetch;
+  try {
+    const err = await finishInSeedance({ image: "/no/such/start.jpg", prompt: "orbit" }).catch((e) => e);
+    assert.ok(err instanceof MischiefError);
+    assert.match(err.message, /start frame/);
+    assert.equal(billingOutcome(err), "not_billed");
+    assert.equal(sent, false);
+  } finally {
+    globalThis.fetch = realFetch;
+    if (saved === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = saved;
+  }
+});

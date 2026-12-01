@@ -130,6 +130,10 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
     await deps.store.save(run);
     deps.onChange?.(run);
   };
+  // Saves after a submit are best effort: a failed write (disk full, EIO) is logged, not thrown,
+  // so it can't reject the batch and crash the server with paid jobs in flight. The next save
+  // writes the same state, and the page reads the live run from memory meanwhile.
+  const saveOrLog = () => save().catch((err) => logSaveError(run, err));
 
   // A bad key, no credits or no access fails every later submit the same way: stop there.
   let stopped: string | null = null;
@@ -138,7 +142,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       clip.status = "failed";
       clip.costUsd = 0;
       clip.error = `Not sent: ${stopped}`;
-      await save();
+      await saveOrLog();
       return;
     }
     let hold: Reservation;
@@ -147,11 +151,20 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
     } catch (err) {
       clip.status = "failed";
       clip.error = (err as Error).message;
-      await save();
+      await saveOrLog();
       return;
     }
     clip.status = "generating";
-    await save();
+    try {
+      await save();
+    } catch (err) {
+      // Nothing was sent yet: give the hold back rather than leave it open and the clip stuck.
+      hold.release();
+      clip.status = "failed";
+      clip.costUsd = 0;
+      clip.error = `Not sent: could not save the run (${(err as Error).message}).`;
+      return;
+    }
     try {
       const result = await generate(
         { image, prompt: clip.prompt, duration: run.duration, resolution: run.resolution, seed: run.seed },
@@ -160,7 +173,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
           onUpdate: (job) => {
             if (job.id && clip.jobId !== job.id) {
               clip.jobId = job.id;
-              void save();
+              void saveOrLog();
             }
           },
         },
@@ -182,7 +195,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       clip.error = failureMessage(err, outcome);
       if (shouldStopBatch(err)) stopped ??= (err as Error).message;
     }
-    await save();
+    await saveOrLog();
   });
   return run;
 }
@@ -243,7 +256,16 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
   };
   const finish = run.finish;
   run.writerPid = process.pid; // this process now owns the finish; see recoverInterrupted
-  await deps.store.save(run);
+  try {
+    await deps.store.save(run);
+  } catch (err) {
+    // Nothing was sent yet: give the hold back and say so, rather than leave it open.
+    hold.release();
+    finish.status = "failed";
+    finish.costUsd = 0;
+    finish.error = `Not sent: could not save the run (${(err as Error).message}).`;
+    throw err;
+  }
   deps.onChange?.(run);
 
   const call = deps.finish ?? finishInSeedance;
@@ -264,7 +286,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
           onUpdate: (job) => {
             if (job.id && finish.jobId !== job.id) {
               finish.jobId = job.id;
-              void deps.store.save(run);
+              void storeOrLog(deps.store, run);
             }
           },
         },
@@ -284,7 +306,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
       finish.status = "failed";
       finish.error = failureMessage(err, outcome);
     }
-    await deps.store.save(run);
+    await storeOrLog(deps.store, run);
     deps.onChange?.(run);
     return run;
   })();
@@ -309,7 +331,18 @@ function recordFailure(item: { costUsd?: number | null }, err: unknown, hold: Re
   return outcome;
 }
 
+/** A save whose failure must not stop the work: log it and carry on. */
+function storeOrLog(store: RunStore, run: Run): Promise<void> {
+  return store.save(run).catch((err) => logSaveError(run, err));
+}
+
+function logSaveError(run: Run, err: unknown): void {
+  console.error(`Could not save run ${run.id}: ${(err as Error)?.message ?? err}`);
+}
+
 function failureMessage(err: unknown, outcome: FailureOutcome): string {
   const message = (err as Error)?.message ?? String(err);
-  return outcome === "unknown" ? `${message} It may still have been billed: check openrouter.ai/activity.` : message;
+  // The shared client already says so for some errors; say it once.
+  if (outcome !== "unknown" || message.includes("openrouter.ai/activity")) return message;
+  return `${message} It may still have been billed: check openrouter.ai/activity.`;
 }
