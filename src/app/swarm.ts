@@ -158,13 +158,10 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Prom
       }
       clip.status = "done";
     } catch (err) {
-      // A rejected submit (4xx) is free, so give the estimate back. A job that failed after
-      // it was accepted may still be billed, so keep the hold there. Nothing is retried:
-      // every submit is a paid generation.
-      if (!clip.jobId) hold.release();
-      else hold.settle(null);
+      // Nothing is retried: every submit is a paid generation.
+      const outcome = recordFailure(clip, err, hold);
       clip.status = "failed";
-      clip.error = (err as Error).message;
+      clip.error = failureMessage(err, outcome);
     }
     await save();
   });
@@ -261,14 +258,53 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
       }
       finish.status = "done";
     } catch (err) {
-      if (!finish.jobId) hold.release();
-      else hold.settle(null);
+      const outcome = recordFailure(finish, err, hold);
       finish.status = "failed";
-      finish.error = (err as Error).message;
+      finish.error = failureMessage(err, outcome);
     }
     await deps.store.save(run);
     deps.onChange?.(run);
     return run;
   })();
   return { run, done };
+}
+
+/**
+ * Whether a failure was billed, following OpenRouter's billing rules:
+ *   free     a submit OpenRouter refused (4xx, or a local error before sending), or a job
+ *            that ended failed, cancelled or expired. The hold is released, cost 0.
+ *   known    the job completed and reported its cost before something later failed
+ *            (writing the file). The hold was already settled with that cost.
+ *   unknown  a 5xx or network error on submit, a poll timeout, or a download error: the job
+ *            may have run and been billed. The hold keeps the estimate, cost null (estimated).
+ */
+export type FailureOutcome = "free" | "known" | "unknown";
+
+const UNBILLED_JOB_STATES = new Set(["failed", "cancelled", "expired"]);
+
+export function classifyFailure(err: unknown, accepted: boolean): FailureOutcome {
+  if (err instanceof MischiefError) {
+    if (err.job && UNBILLED_JOB_STATES.has(err.job.status)) return "free";
+    if (!accepted && err.status !== undefined && err.status >= 400 && err.status < 500) return "free";
+    if (!accepted && err.status === undefined && !err.job) return "free"; // refused locally, never sent
+  }
+  return "unknown";
+}
+
+function recordFailure(item: { jobId?: string; costUsd?: number | null }, err: unknown, hold: Reservation): FailureOutcome {
+  if (typeof item.costUsd === "number") return "known";
+  const outcome = classifyFailure(err, !!item.jobId);
+  if (outcome === "free") {
+    hold.release();
+    item.costUsd = 0;
+  } else {
+    hold.settle(null);
+    item.costUsd = null;
+  }
+  return outcome;
+}
+
+function failureMessage(err: unknown, outcome: FailureOutcome): string {
+  const message = (err as Error)?.message ?? String(err);
+  return outcome === "unknown" ? `${message} It may still have been billed: check openrouter.ai/activity.` : message;
 }

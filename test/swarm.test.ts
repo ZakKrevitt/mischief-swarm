@@ -226,3 +226,36 @@ test("an accepted clip that fails later still counts in the bill; a rejected one
     await cleanup();
   }
 });
+
+test("failures release or keep their budget hold the way OpenRouter bills them", async () => {
+  const job = (status: string) => ({ id: "j", polling_url: "", status }) as any;
+  const cases: { name: string; accepted: boolean; err: unknown; free: boolean }[] = [
+    { name: "400 at submit", accepted: false, err: new MischiefError("bad", 400), free: true },
+    { name: "429 at submit", accepted: false, err: new MischiefError("slow down", 429), free: true },
+    { name: "503 at submit", accepted: false, err: new MischiefError("busy", 503), free: false },
+    { name: "network error at submit", accepted: false, err: new TypeError("fetch failed"), free: false },
+    { name: "job failed", accepted: true, err: new MischiefError("Job j failed", undefined, undefined, job("failed")), free: true },
+    { name: "job cancelled", accepted: true, err: new MischiefError("Job j cancelled", undefined, undefined, job("cancelled")), free: true },
+    { name: "poll timeout", accepted: true, err: new MischiefError("Timed out", undefined, undefined, job("in_progress")), free: false },
+    { name: "download error", accepted: true, err: new MischiefError("OpenRouter 500", 500), free: false },
+  ];
+  for (const c of cases) {
+    const { store, cleanup } = await tempStore();
+    try {
+      const budget = createBudget();
+      const generate = async (_req: MischiefRequest, client?: { onUpdate?: (job: any) => void }): Promise<MischiefResult> => {
+        if (c.accepted) client?.onUpdate?.({ id: "j", polling_url: "", status: "pending" });
+        throw c.err;
+      };
+      const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg", moves: [MOVES[0]!] }, { store, budget, generate });
+      await done;
+      const clip = run.clips[0]!;
+      assert.equal(clip.status, "failed", c.name);
+      assert.equal(budget.spentUsd, c.free ? 0 : 0.015, c.name);
+      assert.equal(billUsd(run).clipsUsd, c.free ? 0 : 0.015, c.name);
+      assert.equal(/openrouter\.ai\/activity/.test(clip.error!), !c.free, c.name);
+    } finally {
+      await cleanup();
+    }
+  }
+});

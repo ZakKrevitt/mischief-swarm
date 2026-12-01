@@ -73,20 +73,21 @@ export function isSettled(run: Run): boolean {
 }
 
 /**
- * What the run has cost so far. A job OpenRouter accepted is counted even if it failed
- * afterwards (a failed download, a provider error), because it may have been billed:
- * the reported cost when there is one, the estimate otherwise. Rejected submits have no
- * job id and are free, so they are left out.
+ * What the run has cost so far, matching the spend guard:
+ *   done                  the reported cost, or the estimate when none came back
+ *   failed, costUsd 0     free (refused at submit, or the job failed, was cancelled or expired)
+ *   failed, costUsd null  may have been billed (server error, timeout, download error): the estimate
+ *   failed, a number      billed before a later step failed
+ * A clip still queued or generating counts nothing yet.
  */
 export function billUsd(run: Run): { clipsUsd: number; finishUsd: number; totalUsd: number; estimated: boolean } {
   let estimated = false;
-  const charge = (item: { status: string; jobId?: string; costUsd?: number | null; estimatedCostUsd: number }): number => {
-    if (item.status === "done" || ((item.status === "failed" || item.status === "generating") && item.jobId)) {
-      if (typeof item.costUsd === "number") return item.costUsd;
-      if (item.status !== "generating") estimated = true;
-      return item.status === "generating" ? 0 : item.estimatedCostUsd;
-    }
-    return 0;
+  const charge = (item: { status: string; costUsd?: number | null; estimatedCostUsd: number }): number => {
+    if (item.status !== "done" && item.status !== "failed") return 0;
+    if (typeof item.costUsd === "number") return item.costUsd;
+    if (item.status === "failed" && item.costUsd === undefined) return 0; // never submitted
+    estimated = true;
+    return item.estimatedCostUsd;
   };
   const clipsUsd = run.clips.reduce((sum, c) => sum + charge(c), 0);
   const finishes = [...(run.pastFinishes ?? []), ...(run.finish ? [run.finish] : [])];

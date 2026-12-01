@@ -35,7 +35,7 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 
 1. `POST /api/runs` with the start image as a data URL, the scene note, length and quality.
 2. `startSwarm` validates, then calls `budget.approve(8 x per-clip estimate)` once. Above the confirm line the server answers 409 with `needsConfirm`, and the page asks before sending again with `confirmed: true`. Past the hard stop it refuses.
-3. The run folder `media/runs/<id>/` gets `start.jpg` and `run.json`. Eight clips run through `mapWithConcurrency(…, 3, …)`. Each takes a budget hold before submit and settles it with `usage.cost`, or releases it if the submit was rejected (no job id, so nothing was billed).
+3. The run folder `media/runs/<id>/` gets `start.jpg` and `run.json`. Eight clips run through `mapWithConcurrency(…, 3, …)`. Each takes a budget hold before submit and settles it with `usage.cost`. On failure (`classifyFailure` in `swarm.ts`): a 4xx at submit or a job that ended failed, cancelled or expired is free, so the hold is released; a 5xx or network error at submit, a poll timeout or a download error may have been billed, so the hold keeps the estimate and the clip says to check openrouter.ai/activity. The run total follows the same rule.
 4. Each clip moves `queued -> generating -> done | failed`, and `run.json` is saved after every change. The page polls `GET /api/runs/:id` every 2 s.
 5. A failed clip is shown with its error and is never retried automatically.
 6. Starring (`POST /api/runs/:id/star`) only changes state. Only "Finish in Seedance" spends.
