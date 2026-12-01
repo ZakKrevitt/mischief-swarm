@@ -73,23 +73,30 @@ export function seedanceBody(req: SeedanceRequest, imageUrl: string) {
 
 /** Submits one Seedance job. Paid: never retried automatically. */
 export async function submitSeedance(req: SeedanceRequest, opts: ClientOptions = {}): Promise<VideoJob> {
-  if (!req.prompt.trim()) throw new MischiefError("Seedance needs a motion prompt.");
+  if (!req.prompt.trim()) throw new MischiefError("Seedance needs a motion prompt.", undefined, undefined, undefined, "prepare");
   const apiKey = opts.apiKey ?? process.env.OPENROUTER_API_KEY;
-  if (!apiKey) throw new MischiefError("OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key.");
+  if (!apiKey) throw new MischiefError("OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key.", undefined, undefined, undefined, "prepare");
   const url = new URL("/api/v1/videos", opts.baseUrl ?? OPENROUTER_BASE_URL);
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", "X-Title": "mischief-swarm" },
-    body: JSON.stringify(seedanceBody(req, await toImageUrl(req.image))),
-    signal: opts.signal,
-  });
+  const body = JSON.stringify(seedanceBody(req, await toImageUrl(req.image)));
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", "X-Title": "mischief-swarm" },
+      body,
+      signal: opts.signal,
+    });
+  } catch (err) {
+    // The request may have reached OpenRouter, so this counts as possibly billed.
+    throw new MischiefError(`Network error on POST /api/v1/videos: ${(err as Error).message}`, undefined, undefined, undefined, "submit", { cause: err });
+  }
   if (!res.ok) {
     const text = await res.text();
     let message = text.slice(0, 500);
     try {
       message = JSON.parse(text)?.error?.message ?? message;
     } catch {}
-    throw new MischiefError(`OpenRouter ${res.status} on POST /api/v1/videos: ${message}`, res.status, text);
+    throw new MischiefError(`OpenRouter ${res.status} on POST /api/v1/videos: ${message}`, res.status, text, undefined, "submit");
   }
   return (await res.json()) as VideoJob;
 }

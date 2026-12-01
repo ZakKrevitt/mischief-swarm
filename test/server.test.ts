@@ -197,14 +197,19 @@ test("a run written by another process (npm run test-run) keeps updating in the 
       await settled(base, id);
     });
     const file = join(dir, "runs", id, "run.json");
-    const onDisk = JSON.parse(await readFile(file, "utf8"));
+    // The API reports settled from memory; wait until the last save has reached the disk too.
+    let onDisk = JSON.parse(await readFile(file, "utf8"));
+    for (let i = 0; i < 100 && !onDisk.clips.every((c: any) => c.status === "done"); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      onDisk = JSON.parse(await readFile(file, "utf8"));
+    }
     onDisk.clips[0].status = "generating";
     await writeFile(file, JSON.stringify(onDisk));
     await withServer({ mediaRoot: dir }, async (base) => {
       // This server restarted mid-run, so recovery marks the clip failed; the "CLI" then finishes it.
       assert.equal((await (await fetch(`${base}/api/runs/${id}`)).json()).clips[0].status, "failed");
       onDisk.clips[0].status = "done";
-      await new Promise((r) => setTimeout(r, 20)); // a later mtime than the server's own write
+      // No wait: a write in the same clock tick as the server's own must still be noticed.
       await writeFile(file, JSON.stringify(onDisk));
       const run = await (await fetch(`${base}/api/runs/${id}`)).json();
       assert.equal(run.clips[0].status, "done");

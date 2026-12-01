@@ -78,6 +78,8 @@ export interface ClientOptions {
   pollIntervalMs?: number;
   /** Give up waiting after this long. Default 10 min. The job keeps running at OpenRouter. */
   timeoutMs?: number;
+  /** First wait before retrying a failed read; doubles each time. Default 1 s. */
+  retryBaseMs?: number;
   /** Called on every poll, for progress bars and logs. */
   onUpdate?: (job: VideoJob) => void;
   signal?: AbortSignal;
@@ -103,9 +105,42 @@ export class MischiefError extends Error {
     readonly status?: number,
     readonly body?: string,
     readonly job?: VideoJob,
+    /** Where it failed: before any request, on submit, while polling, the job itself, or on download. */
+    readonly phase?: Phase,
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     this.name = "MischiefError";
+  }
+}
+
+export type Phase = "prepare" | "submit" | "poll" | "job" | "download";
+
+/**
+ * Whether a failed clip can have cost money, following OpenRouter's billing rules
+ * (https://openrouter.ai/docs/api_reference/videos.md#billing):
+ *
+ *   not_billed      nothing reached OpenRouter, a 4xx on submit, or the job ended
+ *                   failed, cancelled or expired (the hold is usually released)
+ *   may_be_billed   a 5xx or network error on submit (the job may have started),
+ *                   a poll timeout or poll error (the job may still finish), or a
+ *                   download failure after the job completed (it was billed)
+ *
+ * When in doubt it answers may_be_billed, so a budget never undercounts.
+ * A failed job can still be charged in rare cases (moderation); check
+ * https://openrouter.ai/activity before assuming a retry is free.
+ */
+export function billingOutcome(err: unknown): "not_billed" | "may_be_billed" {
+  if (!(err instanceof MischiefError)) return "may_be_billed";
+  switch (err.phase) {
+    case "prepare":
+      return "not_billed";
+    case "submit":
+      return err.status !== undefined && err.status >= 400 && err.status < 500 ? "not_billed" : "may_be_billed";
+    case "job":
+      return "not_billed";
+    default:
+      return "may_be_billed";
   }
 }
 
@@ -114,6 +149,7 @@ export const DEFAULT_DURATION: Duration = 3;
 export const DEFAULT_RESOLUTION: Resolution = "480p";
 
 export function estimateCostUsd(duration: Duration = DEFAULT_DURATION, resolution: Resolution = DEFAULT_RESOLUTION): number {
+  validateRequest({ image: "-", prompt: "-", duration, resolution });
   return round(duration * PRICE_PER_SECOND_USD[resolution]);
 }
 
@@ -143,8 +179,33 @@ export async function toImageUrl(image: string | Uint8Array): Promise<string> {
 
 /** Step 1: submit a job. This starts a paid generation; it is never retried automatically. */
 export async function submit(req: MischiefRequest, opts: ClientOptions = {}): Promise<VideoJob> {
+  let body: Record<string, unknown>;
+  try {
+    body = await buildBody(req);
+    apiKeyFrom(opts);
+  } catch (err) {
+    throw tagged(err, "prepare");
+  }
+  try {
+    const res = await request(opts, "/api/v1/videos", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return (await res.json()) as VideoJob;
+  } catch (err) {
+    const e = tagged(err, "submit");
+    if (billingOutcome(e) === "not_billed") throw e;
+    throw new MischiefError(
+      `${e.message} The job may have started and can still bill: check https://openrouter.ai/activity before submitting it again.`,
+      e.status, e.body, undefined, "submit", { cause: err },
+    );
+  }
+}
+
+async function buildBody(req: MischiefRequest): Promise<Record<string, unknown>> {
   validateRequest(req);
-  const body = {
+  return {
     model: MISCHIEF_MODEL,
     prompt: req.prompt,
     duration: req.duration ?? DEFAULT_DURATION,
@@ -159,12 +220,6 @@ export async function submit(req: MischiefRequest, opts: ClientOptions = {}): Pr
       },
     ],
   };
-  const res = await request(opts, "/api/v1/videos", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return (await res.json()) as VideoJob;
 }
 
 /** Step 2: poll until the job finishes. Throws on failed, cancelled, expired or timeout. */
@@ -175,17 +230,25 @@ export async function poll(job: VideoJob, opts: ClientOptions = {}): Promise<Vid
   opts.onUpdate?.(current);
   while (current.status === "pending" || current.status === "in_progress") {
     if (Date.now() > deadline) {
-      throw new MischiefError(`Timed out waiting for job ${current.id}. It may still finish; poll ${current.polling_url}.`, undefined, undefined, current);
+      throw new MischiefError(`Timed out waiting for job ${current.id}. It may still finish; poll ${current.polling_url}.`, undefined, undefined, current, "poll");
     }
     await sleep(interval, opts.signal);
-    current = await withRetry(async () => {
-      const res = await request(opts, current.polling_url);
-      return (await res.json()) as VideoJob;
-    }, opts.signal);
+    const previous = current;
+    try {
+      // polling_url is absolute and may be on a regional host. If that host refuses the key,
+      // fall back to the same job on the base API origin.
+      current = await firstWorking(opts, [previous.polling_url, `/api/v1/videos/${previous.id}`], async (res) => (await res.json()) as VideoJob, 1);
+    } catch (err) {
+      // One try per poll: the poll loop is the retry. An outage (429, 5xx, network) does not end
+      // the job at OpenRouter, so keep polling until the deadline instead of failing a clip that
+      // may still finish and bill.
+      if (isTransient(err) && !opts.signal?.aborted) continue;
+      throw tagged(err, "poll", previous);
+    }
     opts.onUpdate?.(current);
   }
   if (current.status !== "completed") {
-    throw new MischiefError(`Job ${current.id} ${current.status}: ${current.error ?? "no reason given"}`, undefined, undefined, current);
+    throw new MischiefError(`Job ${current.id} ${current.status}: ${current.error ?? "no reason given"}`, undefined, undefined, current, "job");
   }
   return current;
 }
@@ -193,15 +256,21 @@ export async function poll(job: VideoJob, opts: ClientOptions = {}): Promise<Vid
 /** Step 3: download the finished MP4. Outputs stay available for about 24 hours after completion. */
 export async function download(job: VideoJob, opts: ClientOptions = {}): Promise<Uint8Array> {
   if (job.expires_at !== undefined && job.expires_at * 1000 < Date.now()) {
-    throw new MischiefError(`Job ${job.id} expired at ${new Date(job.expires_at * 1000).toISOString()}. Generating it again is a new paid run.`, 410, undefined, job);
+    throw new MischiefError(`Job ${job.id} expired at ${new Date(job.expires_at * 1000).toISOString()}. Generating it again is a new paid run.`, 410, undefined, job, "download");
   }
-  // unsigned_urls are on openrouter.ai (seen in the probe), so request() adds the key.
-  // If one ever pointed elsewhere, request() would fetch it without the key.
-  const url = job.unsigned_urls?.[0] ?? `/api/v1/videos/${job.id}/content?index=0`;
-  return withRetry(async () => {
-    const res = await request(opts, url);
-    return new Uint8Array(await res.arrayBuffer());
-  }, opts.signal);
+  // Try, in order: the job's own content URL (absolute, maybe on a regional host), the same
+  // content on the base API origin, then the signed storage URL, which needs no key. A 401 or
+  // 403 moves on to the next one, so a host that refuses the key does not lose a paid clip.
+  const candidates = [
+    job.unsigned_urls?.[0],
+    `/api/v1/videos/${job.id}/content?index=0`,
+    job.urls?.[0],
+  ].filter((u): u is string => Boolean(u));
+  try {
+    return await firstWorking(opts, candidates, async (res) => new Uint8Array(await res.arrayBuffer()));
+  } catch (err) {
+    throw tagged(err, "download", job);
+  }
 }
 
 /** Submit, poll and download one clip, and report what it cost and how long it took. */
@@ -210,6 +279,7 @@ export async function generate(req: MischiefRequest, opts: ClientOptions = {}): 
   const duration = req.duration ?? DEFAULT_DURATION;
   const resolution = req.resolution ?? DEFAULT_RESOLUTION;
   const submitted = await submit({ ...req, duration, resolution }, opts);
+  // poll() and download() tag their errors with a phase, so billingOutcome(err) works on what generate() throws.
   const done = await poll(submitted, opts);
   const video = await download(done, opts);
   return {
@@ -222,25 +292,91 @@ export async function generate(req: MischiefRequest, opts: ClientOptions = {}): 
   };
 }
 
+/**
+ * Finish a job that was already submitted: fetch it by id, poll until done, download.
+ * Use this, not a new submit, after a poll or download error, or after a crash:
+ * resuming never pays again. Store job.id as soon as submit() returns so you can.
+ */
+export async function resume(jobOrId: VideoJob | string, opts: ClientOptions = {}): Promise<{
+  job: VideoJob;
+  video: Uint8Array;
+  costUsd: number | null;
+  wallTimeMs: number;
+}> {
+  const started = Date.now();
+  let job: VideoJob;
+  if (typeof jobOrId === "string") {
+    try {
+      job = await firstWorking(opts, [`/api/v1/videos/${jobOrId}`], async (res) => (await res.json()) as VideoJob);
+    } catch (err) {
+      throw tagged(err, "poll");
+    }
+  } else {
+    job = jobOrId;
+  }
+  const done = await poll(job, opts);
+  const video = await download(done, opts);
+  return { job: done, video, costUsd: typeof done.usage?.cost === "number" ? done.usage.cost : null, wallTimeMs: Date.now() - started };
+}
+
+/**
+ * The job to resume after a failure, or null when there is nothing to resume.
+ * Poll and download errors return the job: call resume(job) instead of submitting again.
+ */
+export function resumableJob(err: unknown): VideoJob | null {
+  if (!(err instanceof MischiefError) || !err.job) return null;
+  return err.phase === "poll" || err.phase === "download" ? err.job : null;
+}
+
+/**
+ * True when every later submit would fail the same way: a bad or missing key (401),
+ * no credits (402) or no access (403). A batch should stop at the first one.
+ */
+export function shouldStopBatch(err: unknown): boolean {
+  if (!(err instanceof MischiefError)) return false;
+  if (err.phase === "prepare" && /OPENROUTER_API_KEY/.test(err.message)) return true;
+  return err.phase === "submit" && (err.status === 401 || err.status === 402 || err.status === 403);
+}
+
 /** One clip's hold on the budget. Settle it with the real cost, or release it if nothing was billed. */
 export interface Reservation {
   /** The clip finished: replace the estimate with the reported cost (null keeps the estimate). */
   settle(actualUsd: number | null): void;
-  /** The submit was rejected or the job failed unbilled: give the estimate back. */
+  /** Nothing was billed: give the estimate back. */
   release(): void;
+  /** The clip failed: release or keep the estimate according to billingOutcome(err). Returns which. */
+  fail(err: unknown): "not_billed" | "may_be_billed";
+}
+
+/** A batch's approved spend. Clips reserve from it; close() gives back what the batch did not use. */
+export interface Approval {
+  /** Approved spend not yet reserved by a clip. */
+  readonly remainingUsd: number;
+  /** The batch is over (finished, cancelled or stopped early): return its unused spend. */
+  close(): void;
 }
 
 /**
  * A spend guard for kits that run many clips.
  *
  *   const budget = createBudget({ confirm: askUser });
- *   await budget.approve(clips.length * estimateCostUsd(5, "480p"));   // asks once above $5
- *   const hold = budget.reserve(estimate);                             // before each submit
+ *   const batch = await budget.approve(clips.length * estimateCostUsd(5, "480p"));  // asks once above $5
+ *   const hold = budget.reserve(estimate, batch);                                   // before each submit
  *   try { const r = await generate(req); hold.settle(r.costUsd); }
- *   catch (err) { hold.release(); throw err; }
+ *   catch (err) {
+ *     const job = resumableJob(err);
+ *     if (job) { const r = await resume(job); hold.settle(r.costUsd); }             // keep the hold open
+ *     // if resume() throws too, call hold.fail(thatError)
+ *     else { hold.fail(err); throw err; }
+ *   }
+ *   batch.close();                                                                  // when the batch ends
  *
- * reserve() refuses anything past hardStopUsd, and refuses to cross confirmAboveUsd
- * unless approve() was confirmed first, so a kit cannot skip the question by accident.
+ * approve() commits the whole batch up front, so a second batch approved while the
+ * first is still queued sees both, and an approved clip is never refused later.
+ * The lines are checked against holds plus approved-but-unreserved commitments.
+ * Once approve() is confirmed, the session is not asked again below the hard stop.
+ * reserve() without an approval, or past what its approval has left, is checked
+ * against both lines, so a kit cannot skip the question by accident.
  */
 export function createBudget(opts: {
   confirmAboveUsd?: number;
@@ -249,28 +385,68 @@ export function createBudget(opts: {
 } = {}) {
   const confirmAbove = opts.confirmAboveUsd ?? 5;
   const hardStop = opts.hardStopUsd ?? 20;
-  let spent = 0;
+  let spent = 0; // holds: clips reserved, settled or kept
+  let committed = 0; // approved for batches, not yet reserved
   let confirmed = false;
+  const approvals = new WeakMap<Approval, { remaining: number }>();
+
+  const totalWith = (extraUsd: number, what: string): number => {
+    const total = round(spent + committed + extraUsd);
+    if (total > hardStop) {
+      throw new MischiefError(`${what} would take spend to $${total}, past the $${hardStop} hard stop.`);
+    }
+    return total;
+  };
+
   return {
-    /** Check a planned batch up front, so the user is asked once, not mid-run. */
-    async approve(plannedUsd: number): Promise<void> {
-      if (spent + plannedUsd > hardStop) {
-        throw new MischiefError(`Planned spend $${round(spent + plannedUsd)} is over the $${hardStop} hard stop.`);
-      }
-      if (!confirmed && spent + plannedUsd > confirmAbove) {
-        if (!opts.confirm || !(await opts.confirm(round(spent + plannedUsd)))) {
-          throw new MischiefError(`Planned spend $${round(spent + plannedUsd)} is over $${confirmAbove} and was not confirmed.`);
+    /**
+     * Approve a planned batch up front, so the user is asked once, not mid-run.
+     * The amount is committed before confirm() is awaited, so overlapping batches
+     * are counted together. Call close() on the result when the batch ends.
+     */
+    async approve(plannedUsd: number): Promise<Approval> {
+      checkAmount(plannedUsd, "approve()");
+      const total = totalWith(plannedUsd, "This batch");
+      const state = { remaining: round(plannedUsd) };
+      committed = round(committed + state.remaining);
+      if (!confirmed && total > confirmAbove) {
+        let ok = false;
+        try {
+          ok = Boolean(opts.confirm && (await opts.confirm(total)));
+        } finally {
+          if (!ok) committed = round(committed - state.remaining);
         }
+        if (!ok) throw new MischiefError(`Planned spend $${total} is over $${confirmAbove} and was not confirmed.`);
         confirmed = true;
       }
+      const approval: Approval = {
+        get remainingUsd() {
+          return state.remaining;
+        },
+        close() {
+          committed = round(committed - state.remaining);
+          state.remaining = 0;
+        },
+      };
+      approvals.set(approval, state);
+      return approval;
     },
-    /** Hold the estimate for one clip before submitting it. */
-    reserve(estimateUsd: number): Reservation {
-      if (spent + estimateUsd > hardStop) {
-        throw new MischiefError(`Stopping: the next clip would take spend past the $${hardStop} hard stop.`);
+
+    /** Hold the estimate for one clip before submitting it, drawing first from its batch's approval. */
+    reserve(estimateUsd: number, approval?: Approval): Reservation {
+      checkAmount(estimateUsd, "reserve()");
+      const state = approval ? approvals.get(approval) : undefined;
+      const covered = state ? Math.min(state.remaining, estimateUsd) : 0;
+      const extra = round(estimateUsd - covered);
+      if (extra > 0) {
+        const total = totalWith(extra, "The next clip");
+        if (!confirmed && total > confirmAbove) {
+          throw new MischiefError(`Stopping: the next clip would take spend past $${confirmAbove}. Call approve() with the planned total first.`);
+        }
       }
-      if (!confirmed && spent + estimateUsd > confirmAbove) {
-        throw new MischiefError(`Stopping: the next clip would take spend past $${confirmAbove}. Call approve() with the planned total first.`);
+      if (state) {
+        state.remaining = round(state.remaining - covered);
+        committed = round(committed - covered);
       }
       spent = round(spent + estimateUsd);
       let open = true;
@@ -280,12 +456,26 @@ export function createBudget(opts: {
         spent = round(spent - estimateUsd + actualUsd);
       };
       return {
-        settle: (actualUsd) => close(actualUsd ?? estimateUsd),
+        settle: (actualUsd) => {
+          if (actualUsd !== null) checkAmount(actualUsd, "settle()");
+          close(actualUsd ?? estimateUsd);
+        },
         release: () => close(0),
+        fail: (err) => {
+          const outcome = billingOutcome(err);
+          close(outcome === "not_billed" ? 0 : estimateUsd);
+          return outcome;
+        },
       };
     },
+
+    /** Holds only: what clips have cost, or may have cost, so far. */
     get spentUsd() {
       return spent;
+    },
+    /** Approved for batches but not yet reserved by a clip. */
+    get committedUsd() {
+      return committed;
     },
   };
 }
@@ -314,13 +504,25 @@ export async function mapWithConcurrency<T, R>(
 
 // Internals
 
-async function request(opts: ClientOptions, pathOrUrl: string, init: RequestInit = {}): Promise<Response> {
+function apiKeyFrom(opts: ClientOptions): string {
   const apiKey = opts.apiKey ?? process.env.OPENROUTER_API_KEY;
   if (!apiKey) throw new MischiefError("OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key.");
-  const url = new URL(pathOrUrl, opts.baseUrl ?? OPENROUTER_BASE_URL);
+  return apiKey;
+}
+
+/** The key goes only to the base API origin and its https subdomains (OpenRouter's regional hosts). */
+function sendsKeyTo(url: URL, base: URL): boolean {
+  if (url.origin === base.origin) return true;
+  return url.protocol === "https:" && url.hostname.endsWith(`.${base.hostname}`);
+}
+
+async function request(opts: ClientOptions, pathOrUrl: string, init: RequestInit = {}): Promise<Response> {
+  const apiKey = apiKeyFrom(opts);
+  const base = new URL(opts.baseUrl ?? OPENROUTER_BASE_URL);
+  const url = new URL(pathOrUrl, base);
   const headers = new Headers(init.headers);
-  // Only send the key to OpenRouter, never to a third-party download URL.
-  if (url.origin === new URL(opts.baseUrl ?? OPENROUTER_BASE_URL).origin) {
+  // Never send the key to a third-party host, such as a signed storage URL.
+  if (sendsKeyTo(url, base)) {
     headers.set("Authorization", `Bearer ${apiKey}`);
   }
   headers.set("X-Title", "mischief-template");
@@ -333,17 +535,48 @@ async function request(opts: ClientOptions, pathOrUrl: string, init: RequestInit
 }
 
 /** Retries reads (poll, download) on 429, 5xx and network errors. Never used for submit, which costs money. */
-async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, attempts = 4): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, opts: ClientOptions, attempts = 6): Promise<T> {
   for (let i = 1; ; i++) {
     try {
       return await fn();
     } catch (err) {
-      const status = err instanceof MischiefError ? err.status : undefined;
-      const retryable = status === undefined ? !(err instanceof MischiefError) : status === 429 || status >= 500;
-      if (!retryable || i >= attempts) throw err;
-      await sleep(1_000 * 2 ** (i - 1), signal);
+      if (!isTransient(err) || opts.signal?.aborted || i >= attempts) throw err;
+      await sleep((opts.retryBaseMs ?? 1_000) * 2 ** (i - 1), opts.signal);
     }
   }
+}
+
+/** 429, 5xx and network errors: worth trying again. */
+function isTransient(err: unknown): boolean {
+  if (!(err instanceof MischiefError)) return !(err instanceof Error && err.name === "AbortError");
+  if (err.status === undefined) return err.cause !== undefined && isTransient(err.cause);
+  return err.status === 429 || err.status >= 500;
+}
+
+/** Reads the first URL that works, with retries. A 401, 403 or 404 moves on to the next URL. */
+async function firstWorking<T>(opts: ClientOptions, urls: string[], read: (res: Response) => Promise<T>, attempts = 6): Promise<T> {
+  let lastError: unknown;
+  const base = opts.baseUrl ?? OPENROUTER_BASE_URL;
+  for (const url of new Set(urls.map((u) => new URL(u, base).href))) {
+    try {
+      return await withRetry(async () => read(await request(opts, url)), opts, attempts);
+    } catch (err) {
+      lastError = err;
+      const status = err instanceof MischiefError ? err.status : undefined;
+      if (status !== 401 && status !== 403 && status !== 404) throw err;
+    }
+  }
+  throw lastError;
+}
+
+/** Marks an error with the phase it happened in, keeping status, body and the job. */
+function tagged(err: unknown, phase: Phase, job?: VideoJob): MischiefError {
+  if (err instanceof MischiefError) {
+    if (err.phase) return err;
+    return new MischiefError(err.message, err.status, err.body, err.job ?? job, phase, { cause: err.cause ?? err });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return new MischiefError(`${phase} failed: ${message}`, undefined, undefined, job, phase, { cause: err });
 }
 
 function errorMessage(text: string): string {
@@ -385,6 +618,13 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(signal.reason);
     }, { once: true });
   });
+}
+
+/** Budget amounts must be finite and not negative: NaN would turn every comparison off, a negative amount would raise the lines. */
+function checkAmount(usd: number, where: string): void {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) {
+    throw new MischiefError(`${where} needs a finite amount of $0 or more, got ${usd}.`);
+  }
 }
 
 function round(usd: number): number {
