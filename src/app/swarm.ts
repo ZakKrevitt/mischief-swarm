@@ -221,6 +221,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
     estimatedCostUsd: estimate,
   };
   const finish = run.finish;
+  run.writerPid = process.pid; // this process now owns the finish; see recoverInterrupted
   await deps.store.save(run);
   deps.onChange?.(run);
 

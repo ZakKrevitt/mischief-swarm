@@ -288,3 +288,25 @@ test("after a restart, clips and finishes left generating are settled as failed"
     await cleanup();
   }
 });
+
+test("a restart leaves alone a run another live process is still generating", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: createBudget(), generate: fakeGenerate().fn });
+    await done;
+    run.clips[0]!.status = "generating";
+    run.writerPid = process.ppid; // a process that is certainly running: npm run test-run, say
+    await store.save(run);
+    const fresh = new RunStore(store.root);
+    assert.deepEqual(await recoverInterrupted(fresh), []);
+    assert.equal((await fresh.get(run.id))!.clips[0]!.status, "generating");
+
+    run.writerPid = 2 ** 22 + 1; // above Linux's pid_max, so no such process
+    await store.save(run);
+    const later = new RunStore(store.root);
+    assert.deepEqual(await recoverInterrupted(later), [run.id]);
+    assert.equal((await later.get(run.id))!.clips[0]!.status, "failed");
+  } finally {
+    await cleanup();
+  }
+});

@@ -61,6 +61,8 @@ export interface Run {
   mock: boolean;
   clips: Clip[];
   starred: string | null;
+  /** The process generating for this run (the server, or npm run test-run). A restart leaves its run alone while it lives. */
+  writerPid?: number;
   /** The latest Seedance finish. */
   finish?: Finish;
   /** Earlier finishes, oldest first. Kept so their takes and charges are never lost. */
@@ -122,6 +124,7 @@ export class RunStore {
   async create(run: Run, image: Uint8Array): Promise<Run> {
     await mkdir(this.dir(run.id), { recursive: true });
     await writeFile(join(this.dir(run.id), run.image), image);
+    run.writerPid = process.pid;
     this.owned.add(run.id);
     await this.save(run);
     return run;
@@ -173,9 +176,21 @@ function round(usd: number): number {
   return Math.round(usd * 10_000) / 10_000;
 }
 
+/** True when another process with this pid is still running (EPERM means it exists but is not ours). */
+function otherProcessAlive(pid: number | undefined): boolean {
+  if (!pid || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /**
- * After a restart, nothing is generating any more: the process that was waiting on those
- * jobs is gone. Mark them failed so the page stops polling and the run can be finished again.
+ * After a restart, the process that was waiting on a run's jobs is gone. Mark them failed so
+ * the page stops polling and the run can be finished again. A run whose writer is another
+ * process that is still alive (npm run test-run going while the server starts) is left alone.
  * A queued clip was never sent, so it is free. A generating clip or finish may have been
  * submitted, so it keeps its estimate in the bill and says to check openrouter.ai/activity.
  */
@@ -183,6 +198,7 @@ export async function recoverInterrupted(store: RunStore): Promise<string[]> {
   const fixed: string[] = [];
   const note = "Interrupted by a server restart. It may still have been billed: check openrouter.ai/activity.";
   for (const run of await store.list()) {
+    if (otherProcessAlive(run.writerPid)) continue;
     let changed = false;
     for (const clip of run.clips) {
       if (clip.status === "queued") {

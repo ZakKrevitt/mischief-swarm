@@ -54,7 +54,7 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 - Show the cost and wall time of every clip, the run total, and the session spend. The run total counts every job OpenRouter accepted, including ones that failed afterwards (estimate when no cost came back); rejected submits are free and left out.
 - Mock mode has no spend limits: it spends nothing, and the page shows what the run would have cost. A mock run can only be finished by a mock server, and a real run by a real one, so a button that says free never spends.
 - Only this machine's page may call the API: the server checks Host (stops DNS rebinding), refuses a POST whose Origin is another site, and takes only `application/json`, which a plain HTML form cannot send. Keep all three if you add a route that spends.
-- Runs this server started are served from memory; any other run (a CLI run still going) is re-read when its `run.json` changes.
+- Runs this server started are served from memory; any other run (a CLI run still going) is re-read when its `run.json` changes. On startup the server settles runs left generating by a dead process, but skips any run whose `writerPid` is still alive.
 - The key comes from `OPENROUTER_API_KEY` in `.env`. Mock mode needs no key.
 - `src/mischief.ts` is shared. Change it in mischief-template first, then copy it here.
 
