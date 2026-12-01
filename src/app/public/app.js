@@ -267,8 +267,9 @@ function renderFrames() {
     const starred = !!run && run.starred === clip.moveId;
     starButton.setAttribute("aria-pressed", String(starred));
     starButton.setAttribute("aria-label", starred ? `Unstar ${clip.label}` : `Star ${clip.label}`);
-    starButton.title = starred ? "Unstar" : clip.status === "done" ? "Star this take" : "Star it once it has finished";
-    starButton.disabled = clip.status !== "done" || run?.finish?.status === "generating";
+    const elsewhere = !!run?.writtenElsewhere;
+    starButton.title = elsewhere ? "Still generating in npm run test-run: star a take once it finishes" : starred ? "Unstar" : clip.status === "done" ? "Star this take" : "Star it once it has finished";
+    starButton.disabled = elsewhere || clip.status !== "done" || run?.finish?.status === "generating";
   });
 }
 

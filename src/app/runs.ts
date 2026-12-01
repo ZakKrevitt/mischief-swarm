@@ -69,6 +69,14 @@ export interface Run {
   pastFinishes?: Finish[];
 }
 
+/**
+ * True while another live process (npm run test-run) is still writing this run. Its saves
+ * would overwrite any change made here, so the app leaves such a run read-only until it settles.
+ */
+export function writtenElsewhere(run: Run): boolean {
+  return !isSettled(run) && otherProcessAlive(run.writerPid);
+}
+
 /** A run is finished when no clip is still waiting or generating. */
 export function isSettled(run: Run): boolean {
   return run.clips.every((c) => c.status === "done" || c.status === "failed");
@@ -177,7 +185,7 @@ function round(usd: number): number {
 }
 
 /** True when another process with this pid is still running (EPERM means it exists but is not ours). */
-function otherProcessAlive(pid: number | undefined): boolean {
+export function otherProcessAlive(pid: number | undefined): boolean {
   if (!pid || pid === process.pid) return false;
   try {
     process.kill(pid, 0);

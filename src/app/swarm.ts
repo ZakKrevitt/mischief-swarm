@@ -25,7 +25,7 @@ import {
   DEFAULT_RESOLUTION,
 } from "../mischief.ts";
 import { MOVES, promptFor, type CameraMove } from "./moves.ts";
-import { newRunId, type Run, type RunStore } from "./runs.ts";
+import { newRunId, writtenElsewhere, type Run, type RunStore } from "./runs.ts";
 import {
   SEEDANCE_DURATION,
   SEEDANCE_RESOLUTION,
@@ -170,6 +170,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Prom
 
 /** Stars one clip, or clears the star with null. Only finished clips can be starred. */
 export async function star(run: Run, moveId: string | null, store: RunStore): Promise<Run> {
+  if (writtenElsewhere(run)) throw new MischiefError("This run is still generating in another process (npm run test-run). Star a take once it finishes.");
   if (moveId !== null) {
     const clip = run.clips.find((c) => c.moveId === moveId);
     if (!clip) throw new MischiefError(`No clip ${moveId} in run ${run.id}.`);

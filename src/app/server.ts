@@ -32,7 +32,7 @@ import {
   type Resolution,
 } from "../mischief.ts";
 import { MOVES } from "./moves.ts";
-import { RunStore, billUsd, isSettled, recoverInterrupted, type Run } from "./runs.ts";
+import { RunStore, billUsd, isSettled, recoverInterrupted, writtenElsewhere, type Run } from "./runs.ts";
 import { CONCURRENCY, estimateSwarmUsd, startFinish, startSwarm, star, type FinishFn, type GenerateFn } from "./swarm.ts";
 import { SEEDANCE_DURATION, SEEDANCE_RESOLUTION, estimateSeedanceUsd, seedanceModel } from "./seedance.ts";
 
@@ -71,7 +71,7 @@ export function createApp(opts: ServerOptions = {}) {
   // Runs left generating by an earlier server process can never finish; settle them first.
   const ready = recoverInterrupted(store).catch((err) => console.error("Could not check earlier runs:", err));
 
-  const view = (run: Run) => ({ ...run, bill: billUsd(run), settled: isSettled(run) });
+  const view = (run: Run) => ({ ...run, bill: billUsd(run), settled: isSettled(run), writtenElsewhere: writtenElsewhere(run) });
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     await ready;

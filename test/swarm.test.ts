@@ -310,3 +310,18 @@ test("a restart leaves alone a run another live process is still generating", as
     await cleanup();
   }
 });
+
+test("a run another live process is still writing cannot be starred, so its next save cannot erase the star", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: createBudget(), generate: fakeGenerate().fn });
+    await done;
+    run.clips[7]!.status = "generating";
+    run.writerPid = process.ppid; // the CLI, still running
+    await assert.rejects(star(run, "push-in", store), /another process/);
+    run.writerPid = process.pid; // this process's own run: starring mid-run is fine
+    assert.equal((await star(run, "push-in", store)).starred, "push-in");
+  } finally {
+    await cleanup();
+  }
+});
