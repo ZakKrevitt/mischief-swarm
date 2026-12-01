@@ -2,9 +2,11 @@
 
 One start image, eight camera moves, one contact sheet. Each clip shows its prompt and what it cost, you star the take you like, and "Finish in Seedance" makes the final from the same start frame and prompt. Built on [tbc/mischief-1](https://openrouter.ai/tbc/mischief-1) through OpenRouter.
 
-<!-- Contact sheet GIF from the first real run goes here: media/orchard-contact-sheet.gif -->
+![Eight papercraft clips in a 4 by 2 grid: a paper robot and a goat on a path past solar terraces, each clip a different camera move](media/paper-path-contact-sheet.gif)
 
-![The app: a robot orchard start image on the left, eight camera-move clips in a 4 by 2 grid with prompt and cost under each, the orbit clip starred, shown in mock mode](media/app.jpg)
+One real run on `samples/paper-path.jpg`: 8 clips at 5 s, 480p, **$0.20 in total**, 56 s of wall time, no failures. Top row: push in, pull out, pan left, pan right. Bottom row: tilt up, crane up, orbit, handheld. The prompts and the bill are in `media/runs.jsonl`.
+
+![The app: a start image on the left, eight camera-move clips in a 4 by 2 grid with prompt and cost under each, the orbit clip starred, shown in mock mode](media/app.jpg)
 
 ## Copy for AI
 
@@ -43,8 +45,8 @@ No key yet? `npm run dev:mock` runs the whole app with fake camera moves cut fro
 From the command line:
 
 ```bash
-npm run test-run                                        # samples/orchard.jpg, 3 s at 480p
-npm run test-run -- samples/orchard.jpg --duration 5 --resolution 720p
+npm run test-run                                        # samples/paper-path.jpg, 3 s at 480p
+npm run test-run -- samples/paper-path.jpg --duration 5 --resolution 720p
 npm run test-run -- --note "the goat chews, leaves sway"
 npm run test-run -- --mock
 ```

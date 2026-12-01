@@ -142,7 +142,7 @@ export function createApp(opts: ServerOptions = {}) {
       }
     }
 
-    const sampleMatch = path.match(/^\/samples\/([\w.-]+\.(?:jpg|png|webp))$/);
+    const sampleMatch = path.match(/^\/samples\/([\w-]+(?:\.swarm\.txt|\.jpg|\.png|\.webp))$/);
     if (method === "GET" && sampleMatch) return sendFile(res, join(resolve("samples"), sampleMatch[1]!));
 
     const mediaMatch = path.match(/^\/media\/runs\/([^/]+)\/([^/]+)$/);
@@ -225,6 +225,7 @@ const TYPES: Record<string, string> = {
   ".jpg": "image/jpeg",
   ".png": "image/png",
   ".webp": "image/webp",
+  ".txt": "text/plain; charset=utf-8",
 };
 
 async function sendFile(res: ServerResponse, file: string, range?: string) {

@@ -98,9 +98,15 @@ for (const type of ["dragleave", "drop"]) els.drop.addEventListener(type, () => 
 els.drop.addEventListener("drop", (e) => { e.preventDefault(); useFile(e.dataTransfer.files[0]); });
 els.drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); els.file.click(); } });
 $("sample").addEventListener("click", async () => {
-  const res = await fetch("/samples/orchard.jpg");
+  const res = await fetch("/samples/paper-path.jpg");
   if (!res.ok) return showImageError("The sample image is missing from samples/.");
-  await useFile(new File([await res.blob()], "orchard.jpg", { type: "image/jpeg" }));
+  await useFile(new File([await res.blob()], "paper-path.jpg", { type: "image/jpeg" }));
+  if (!els.note.value.trim()) {
+    const note = await fetch("/samples/paper-path.swarm.txt").then((r) => (r.ok ? r.text() : "")).catch(() => "");
+    els.note.value = note.trim();
+    renderFrames();
+    renderNote();
+  }
 });
 els.note.addEventListener("input", () => { if (!run) { renderFrames(); renderNote(); } });
 

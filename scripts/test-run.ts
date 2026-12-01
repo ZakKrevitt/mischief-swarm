@@ -2,8 +2,8 @@
  * Runs one swarm from the command line: the sample image through all eight camera
  * moves, then a contact sheet GIF and a line in media/runs.jsonl with the bill.
  *
- *   npm run test-run                                     samples/orchard.jpg, 3 s at 480p
- *   npm run test-run -- samples/orchard.jpg --duration 5 --resolution 720p
+ *   npm run test-run                                     samples/paper-path.jpg, 3 s at 480p
+ *   npm run test-run -- samples/paper-path.jpg --duration 5 --resolution 720p
  *   npm run test-run -- --note "the goat chews, leaves sway"
  *   npm run test-run -- --mock                           no key, no spend
  *
@@ -35,7 +35,7 @@ const { values, positionals } = parseArgs({
   },
 });
 
-const image = positionals[0] ?? "samples/orchard.jpg";
+const image = positionals[0] ?? "samples/paper-path.jpg";
 const name = basename(image, extname(image));
 const noteFile = join("samples", `${name}.swarm.txt`);
 const sceneNote = values.note ?? (existsSync(noteFile) ? (await readFile(noteFile, "utf8")).trim() : "");
