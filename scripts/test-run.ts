@@ -85,10 +85,10 @@ const bill = billUsd(run);
 const wallS = Number(((Date.now() - started) / 1000).toFixed(1));
 let sheet = "";
 try {
-  const { gif, labelled } = await buildContactSheet(run, store.dir(run.id));
+  const { gif } = await buildContactSheet(run, store.dir(run.id));
   const mb = ((await stat(gif)).size / 1024 / 1024).toFixed(1);
   sheet = gif;
-  console.log(`contact sheet: ${gif} (${mb} MB${labelled ? "" : ", unlabelled"})`);
+  console.log(`contact sheet: ${gif} (${mb} MB)`);
 } catch (err) {
   console.log(`contact sheet skipped: ${(err as Error).message.split("\n")[0]} (is ffmpeg installed?)`);
 }

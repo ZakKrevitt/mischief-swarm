@@ -67,5 +67,6 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 
 ## What broke or surprised
 
+- Homebrew's ffmpeg has no `drawtext`, so the first real contact sheet came out unlabelled. Labels are now drawn as PNGs in Node from a pre-rendered glyph atlas (`scripts/label.ts`, `scripts/fonts/label-font.json`) and placed with `overlay`, which every ffmpeg has. Rebuild the atlas with `scripts/fonts/build-label-font.py` if you change the font or size.
 - ffmpeg's `zoompan` has no frame-count constant, so the mock fills it in before building the filter.
 - A contact sheet of eight 5 s clips passes GitHub's 10 MB inline GIF limit at 400 px tiles; `contact-sheet.ts` steps down tile size and frame rate until it fits.

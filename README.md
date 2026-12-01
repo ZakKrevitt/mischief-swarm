@@ -82,6 +82,8 @@ src/mischief.ts           the shared mischief client (from mischief-template)
 src/app/                  the app: moves, swarm, runs, Seedance, mock, server, page
 scripts/test-run.ts       one swarm from the command line, with contact sheet and cost log
 scripts/contact-sheet.ts  the 4 x 2 grid as a GIF under 10 MB
+scripts/label.ts          draws the move labels in Node, so any ffmpeg build works
+scripts/fonts/            the label glyphs (Bricolage Grotesque, SIL Open Font License)
 samples/                  start image and scene note
 media/                    published results; media/runs/ holds your own runs (git-ignored)
 AGENTS.md                 for coding agents: API facts, flow, rules, how to extend
@@ -95,4 +97,4 @@ The key lives only in `.env`, which git ignores. `npm install` turns on a pre-pu
 
 ## License
 
-MIT
+MIT. The label font in `scripts/fonts/` is Bricolage Grotesque under the SIL Open Font License (`scripts/fonts/OFL.txt`).
