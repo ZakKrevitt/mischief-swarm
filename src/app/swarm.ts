@@ -130,6 +130,10 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
     await deps.store.save(run);
     deps.onChange?.(run);
   };
+  // Saves after a submit are best effort: a failed write (disk full, EIO) is logged, not thrown,
+  // so it can't reject the batch and crash the server with paid jobs in flight. The next save
+  // writes the same state, and the page reads the live run from memory meanwhile.
+  const saveOrLog = () => save().catch((err) => logSaveError(run, err));
 
   // A bad key, no credits or no access fails every later submit the same way: stop there.
   let stopped: string | null = null;
@@ -138,7 +142,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       clip.status = "failed";
       clip.costUsd = 0;
       clip.error = `Not sent: ${stopped}`;
-      await save();
+      await saveOrLog();
       return;
     }
     let hold: Reservation;
@@ -147,7 +151,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
     } catch (err) {
       clip.status = "failed";
       clip.error = (err as Error).message;
-      await save();
+      await saveOrLog();
       return;
     }
     clip.status = "generating";
@@ -169,7 +173,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
           onUpdate: (job) => {
             if (job.id && clip.jobId !== job.id) {
               clip.jobId = job.id;
-              void save();
+              void saveOrLog();
             }
           },
         },
@@ -191,7 +195,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       clip.error = failureMessage(err, outcome);
       if (shouldStopBatch(err)) stopped ??= (err as Error).message;
     }
-    await save();
+    await saveOrLog();
   });
   return run;
 }
@@ -282,7 +286,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
           onUpdate: (job) => {
             if (job.id && finish.jobId !== job.id) {
               finish.jobId = job.id;
-              void deps.store.save(run);
+              void storeOrLog(deps.store, run);
             }
           },
         },
@@ -302,7 +306,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
       finish.status = "failed";
       finish.error = failureMessage(err, outcome);
     }
-    await deps.store.save(run);
+    await storeOrLog(deps.store, run);
     deps.onChange?.(run);
     return run;
   })();
@@ -325,6 +329,15 @@ function recordFailure(item: { costUsd?: number | null }, err: unknown, hold: Re
   const outcome = hold.fail(err) === "not_billed" ? "free" : "unknown";
   item.costUsd = outcome === "free" ? 0 : null;
   return outcome;
+}
+
+/** A save whose failure must not stop the work: log it and carry on. */
+function storeOrLog(store: RunStore, run: Run): Promise<void> {
+  return store.save(run).catch((err) => logSaveError(run, err));
+}
+
+function logSaveError(run: Run, err: unknown): void {
+  console.error(`Could not save run ${run.id}: ${(err as Error)?.message ?? err}`);
 }
 
 function failureMessage(err: unknown, outcome: FailureOutcome): string {
