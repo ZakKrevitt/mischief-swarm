@@ -17,10 +17,14 @@ async function tempStore() {
   return { store: new RunStore(join(dir, "runs")), cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
 
-function fakeGenerate(opts: { fail?: (req: MischiefRequest) => boolean; cost?: number | null; delayMs?: number } = {}) {
+function fakeGenerate(opts: { fail?: (req: MischiefRequest) => boolean; cost?: number | null; delayMs?: number; waitForInFlight?: number } = {}) {
   const calls: MischiefRequest[] = [];
   let inFlight = 0;
   let maxInFlight = 0;
+  // Optional barrier: the first calls wait until this many are in flight at once, so a test of
+  // the concurrency limit doesn't depend on timing (under load a 5 ms clip can end before the next starts).
+  let releaseWave: () => void = () => {};
+  const wave = new Promise<void>((r) => (releaseWave = r));
   const fn = async (req: MischiefRequest, client?: { onUpdate?: (job: any) => void }): Promise<MischiefResult> => {
     calls.push(req);
     inFlight++;
@@ -28,6 +32,10 @@ function fakeGenerate(opts: { fail?: (req: MischiefRequest) => boolean; cost?: n
     try {
       const id = `job-${calls.length}`;
       client?.onUpdate?.({ id, polling_url: "", status: "pending" });
+      if (opts.waitForInFlight) {
+        if (inFlight >= opts.waitForInFlight) releaseWave();
+        await wave;
+      }
       await new Promise((r) => setTimeout(r, opts.delayMs ?? 5));
       if (opts.fail?.(req)) throw new MischiefError("provider error");
       return {
@@ -48,7 +56,7 @@ function fakeGenerate(opts: { fail?: (req: MischiefRequest) => boolean; cost?: n
 test("a swarm runs all eight moves, three at a time, and saves every clip", async () => {
   const { store, cleanup } = await tempStore();
   try {
-    const gen = fakeGenerate();
+    const gen = fakeGenerate({ waitForInFlight: CONCURRENCY });
     const { run, done } = await startSwarm(
       { image: JPEG, mime: "image/jpeg", sceneNote: "  the goat   chews ", duration: 3, resolution: "480p" },
       { store, budget: createBudget(), generate: gen.fn },
@@ -455,6 +463,29 @@ test("a failed save while a clip is generating is logged, not thrown, so the run
   } finally {
     console.error = realError;
     process.off("unhandledRejection", onUnhandled);
+    await cleanup();
+  }
+});
+
+test("repeated server errors at submit stop the batch, so an outage can't keep billing failures", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    let calls = 0;
+    const generate = async (): Promise<MischiefResult> => {
+      calls++;
+      throw new MischiefError("OpenRouter 502 on POST /api/v1/videos", 502, undefined, undefined, "submit");
+    };
+    const budget = createBudget();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate });
+    await done;
+    // Three in a row stop it; clips already in flight may add up to CONCURRENCY - 1 more.
+    assert.ok(calls >= 3 && calls <= 3 + CONCURRENCY - 1, `calls ${calls}`);
+    const notSent = run.clips.filter((c) => c.error!.startsWith("Not sent:"));
+    assert.equal(notSent.length, 8 - calls);
+    assert.ok(notSent.every((c) => c.costUsd === 0 && /kept failing/.test(c.error!)));
+    assert.equal(budget.spentUsd, Math.round(calls * 0.015 * 1000) / 1000); // each 5xx may have billed
+    assert.equal(budget.committedUsd, 0);
+  } finally {
     await cleanup();
   }
 });

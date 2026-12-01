@@ -338,6 +338,50 @@ export function shouldStopBatch(err: unknown): boolean {
   return err.phase === "submit" && (err.status === 401 || err.status === 402 || err.status === 403);
 }
 
+/**
+ * Tracks a batch's outcomes and says when to stop. Stops at the first shouldStopBatch()
+ * error; after `serverErrorsInRow` submits in a row (default 3) that failed with a 5xx,
+ * a network error or a 429; and after `mayBeBilledTotal` submit failures in the batch
+ * (default 5) that may have been billed (5xx or network), so an intermittent outage
+ * cannot keep paying for failures either. Once it says stop, it keeps saying stop.
+ * With clips in flight, expect up to serverErrorsInRow + concurrency - 1 failed submits
+ * before the stop takes effect.
+ *
+ *   const guard = createBatchGuard();
+ *   // after each clip: guard.succeeded(), or `if (guard.failed(err)) stop the batch`
+ */
+export function createBatchGuard(opts: { serverErrorsInRow?: number; mayBeBilledTotal?: number } = {}) {
+  const inRowLimit = opts.serverErrorsInRow ?? 3;
+  const totalLimit = opts.mayBeBilledTotal ?? 5;
+  for (const [name, value] of [["serverErrorsInRow", inRowLimit], ["mayBeBilledTotal", totalLimit]] as const) {
+    if (!Number.isInteger(value) || value < 1) {
+      throw new MischiefError(`${name} must be a whole number of 1 or more, got ${value}.`);
+    }
+  }
+  let inRow = 0;
+  let mayBeBilled = 0;
+  let stopped = false;
+  return {
+    /** A clip finished (or submitted fine): the run of server errors is broken. */
+    succeeded(): void {
+      inRow = 0;
+    },
+    /** A clip failed. Returns true when the batch should stop. */
+    failed(err: unknown): boolean {
+      if (shouldStopBatch(err)) stopped = true;
+      else if (err instanceof MischiefError && err.phase === "submit") {
+        const billed = billingOutcome(err) === "may_be_billed";
+        if (billed && ++mayBeBilled >= totalLimit) stopped = true;
+        if ((billed || err.status === 429) && ++inRow >= inRowLimit) stopped = true;
+      }
+      return stopped;
+    },
+    get stopped() {
+      return stopped;
+    },
+  };
+}
+
 /** One clip's hold on the budget. Settle it with the real cost, or release it if nothing was billed. */
 export interface Reservation {
   /** The clip finished: replace the estimate with the reported cost (null keeps the estimate). */
