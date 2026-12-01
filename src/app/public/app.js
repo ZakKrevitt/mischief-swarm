@@ -313,15 +313,21 @@ function renderFinish() {
   const starredClip = run.clips.find((c) => c.moveId === run.starred);
   const f = run.finish;
 
+  // A run made in the other mode is finished by restarting in that mode (the server refuses otherwise).
+  const otherMode = run.mock !== config.mock;
   els.finishError.hidden = true;
-  if (!starredClip) {
+  if (otherMode) {
+    els.finishText.textContent = run.mock
+      ? "This run was made in mock mode. Restart with npm run dev:mock to finish it, or make a real run."
+      : "This is a real run. Restart with npm run dev to finish it in Seedance.";
+  } else if (!starredClip) {
     els.finishText.textContent = `Star the take you like. ${modelName} remakes it at ${sd.resolution}, ${sd.duration} s, from the same start frame and prompt.`;
   } else {
     els.finishText.textContent = `${starredClip.label}: ${starredClip.prompt}`;
   }
 
   const generating = f?.status === "generating";
-  els.finishButton.disabled = !starredClip || generating;
+  els.finishButton.disabled = otherMode || !starredClip || generating;
   els.finishButton.setAttribute("aria-busy", String(generating));
   els.finishButton.textContent = generating ? "Finishing in Seedance…" : `${f?.status === "failed" ? "Try Seedance again" : f?.status === "done" ? "Make another final" : "Finish in Seedance"} · ${price}`;
 

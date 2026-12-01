@@ -5,6 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import { request } from "node:http";
+import { readFile, writeFile } from "node:fs/promises";
 import { createApp, type ServerOptions } from "../src/app/server.ts";
 import type { MischiefRequest, MischiefResult } from "../src/mischief.ts";
 
@@ -24,7 +26,7 @@ const generate = async (req: MischiefRequest): Promise<MischiefResult> => ({
 const finish = async () => ({ job: { id: "s", polling_url: "", status: "completed" as const }, video: new Uint8Array([1]), costUsd: 0.75, estimatedCostUsd: 0.756, wallTimeMs: 60_000 });
 
 async function withServer(opts: ServerOptions, fn: (base: string) => Promise<void>) {
-  const dir = await mkdtemp(join(tmpdir(), "swarm-server-"));
+  const dir = opts.mediaRoot ?? (await mkdtemp(join(tmpdir(), "swarm-server-")));
   const server = createApp({ mediaRoot: dir, mock: true, generate, finish, ...opts });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -32,7 +34,7 @@ async function withServer(opts: ServerOptions, fn: (base: string) => Promise<voi
     await fn(base);
   } finally {
     server.close();
-    await rm(dir, { recursive: true, force: true });
+    if (!opts.mediaRoot) await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -130,4 +132,85 @@ test("mock mode has no spend limits, since it spends nothing", async () => {
       await settled(base, (await res.json()).id);
     }
   });
+});
+
+/** A raw request, so the test can set Host and Origin the way a browser on another site would. */
+function raw(base: string, path: string, headers: Record<string, string>, body = ""): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = request(`${base}${path}`, { method: "POST", headers }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+test("another website cannot start a paid run", async () => {
+  let calls = 0;
+  const counting = async (req: MischiefRequest) => (calls++, generate(req));
+  await withServer({ mock: false, generate: counting }, async (base) => {
+    const host = new URL(base).host;
+    const body = JSON.stringify({ image: JPEG_DATA_URL, confirmed: true });
+    // A plain HTML form can send text/plain, and its Origin is the other site.
+    assert.equal(await raw(base, "/api/runs", { Host: host, Origin: "https://evil.example", "Content-Type": "text/plain" }, body), 403);
+    assert.equal(await raw(base, "/api/runs", { Host: host, Origin: "null", "Content-Type": "application/json" }, body), 403);
+    // No Origin, but not JSON either: a form post from a browser that leaves Origin off.
+    assert.equal(await raw(base, "/api/runs", { Host: host, "Content-Type": "text/plain" }, body), 415);
+    // DNS rebinding: the attacker's name pointed at 127.0.0.1.
+    assert.equal(await raw(base, "/api/runs", { Host: "evil.example:3000", Origin: "http://evil.example:3000", "Content-Type": "application/json" }, body), 403);
+    assert.equal(calls, 0);
+    // The app's own page still works.
+    assert.equal(await raw(base, "/api/runs", { Host: host, Origin: base, "Content-Type": "application/json" }, body), 201);
+    const [latest] = await (await fetch(`${base}/api/runs`)).json();
+    await settled(base, latest.id);
+  });
+});
+
+test("a mock run cannot be finished by a real server, so a 'free' button never spends", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-server-"));
+  try {
+    let id = "";
+    await withServer({ mediaRoot: dir, mock: true }, async (base) => {
+      id = (await (await post(`${base}/api/runs`, { image: JPEG_DATA_URL })).json()).id;
+      await settled(base, id);
+      await post(`${base}/api/runs/${id}/star`, { moveId: "orbit" });
+    });
+    let finishes = 0;
+    await withServer({ mediaRoot: dir, mock: false, finish: async () => (finishes++, finish()) }, async (base) => {
+      const res = await post(`${base}/api/runs/${id}/finish`, { confirmed: true });
+      assert.equal(res.status, 409);
+      assert.match((await res.json()).error, /mock mode/);
+    });
+    assert.equal(finishes, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a run written by another process (npm run test-run) keeps updating in the app", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-server-"));
+  try {
+    let id = "";
+    await withServer({ mediaRoot: dir }, async (base) => {
+      id = (await (await post(`${base}/api/runs`, { image: JPEG_DATA_URL })).json()).id;
+      await settled(base, id);
+    });
+    const file = join(dir, "runs", id, "run.json");
+    const onDisk = JSON.parse(await readFile(file, "utf8"));
+    onDisk.clips[0].status = "generating";
+    await writeFile(file, JSON.stringify(onDisk));
+    await withServer({ mediaRoot: dir }, async (base) => {
+      // This server restarted mid-run, so recovery marks the clip failed; the "CLI" then finishes it.
+      assert.equal((await (await fetch(`${base}/api/runs/${id}`)).json()).clips[0].status, "failed");
+      onDisk.clips[0].status = "done";
+      await new Promise((r) => setTimeout(r, 20)); // a later mtime than the server's own write
+      await writeFile(file, JSON.stringify(onDisk));
+      const run = await (await fetch(`${base}/api/runs/${id}`)).json();
+      assert.equal(run.clips[0].status, "done");
+      assert.equal(run.settled, true);
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

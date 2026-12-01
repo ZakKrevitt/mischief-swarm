@@ -79,6 +79,20 @@ export function createApp(opts: ServerOptions = {}) {
     const path = url.pathname;
     const method = req.method ?? "GET";
 
+    // The API spends money, so only this machine's own page may call it. A Host check stops
+    // DNS rebinding; on POST, an Origin from another site is refused, and the JSON content type
+    // cannot be sent by a plain HTML form, so a cross-site form post never starts a paid run.
+    if (!isLocalHost(req.headers.host)) return json(res, 403, { error: "Open the app at http://localhost." });
+    if (method === "POST") {
+      const origin = req.headers.origin;
+      if (origin && originHost(origin) !== req.headers.host) {
+        return json(res, 403, { error: "Requests from other sites are refused." });
+      }
+      if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+        return json(res, 415, { error: "Send JSON with Content-Type: application/json." });
+      }
+    }
+
     if (method === "GET" && (path === "/" || path === "/index.html")) return sendFile(res, join(PUBLIC, "index.html"));
     if (method === "GET" && /^\/(app\.js|styles\.css)$/.test(path)) return sendFile(res, join(PUBLIC, path.slice(1)));
 
@@ -136,6 +150,14 @@ export function createApp(opts: ServerOptions = {}) {
       }
       if (method === "POST" && runMatch[2] === "/finish") {
         const body = await readJson(req);
+        // The page prices the finish from run.mock, so a mock run must never reach a real finish (or the reverse).
+        if (run.mock !== !!opts.mock) {
+          return json(res, 409, {
+            error: run.mock
+              ? "This run was made in mock mode. Restart with npm run dev:mock to finish it, or make a real run."
+              : "This is a real run. Restart with npm run dev to finish it in Seedance.",
+          });
+        }
         if (!opts.mock && !process.env.OPENROUTER_API_KEY) return json(res, 400, { error: "OPENROUTER_API_KEY is not set." });
         await guarded(body.confirmed, () => startFinish(run, { store, budget, finish: opts.finish }));
         return json(res, 202, view(run));
@@ -188,6 +210,20 @@ export function createApp(opts: ServerOptions = {}) {
 }
 
 class BadRequest extends Error {}
+
+/** The host:port of an Origin header, or null for "null" and anything unparseable. */
+function originHost(origin: string): string | null {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return null;
+  }
+}
+
+/** localhost, 127.0.0.1 or [::1], on any port. */
+function isLocalHost(host: string | undefined): boolean {
+  return !!host && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
+}
 
 function parseDataUrl(value: unknown): { mime: string; bytes: Uint8Array } {
   const m = typeof value === "string" ? value.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/) : null;
