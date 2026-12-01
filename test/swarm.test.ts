@@ -1,0 +1,200 @@
+// Offline tests for the swarm engine. generate() is faked, so nothing is billed.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createBudget, MischiefError, type MischiefRequest, type MischiefResult } from "../src/mischief.ts";
+import { MOVES, promptFor } from "../src/app/moves.ts";
+import { RunStore, billUsd, isSettled } from "../src/app/runs.ts";
+import { CONCURRENCY, estimateSwarmUsd, startFinish, startSwarm, star } from "../src/app/swarm.ts";
+
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+
+async function tempStore() {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-test-"));
+  return { store: new RunStore(join(dir, "runs")), cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+function fakeGenerate(opts: { fail?: (req: MischiefRequest) => boolean; cost?: number | null; delayMs?: number } = {}) {
+  const calls: MischiefRequest[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fn = async (req: MischiefRequest, client?: { onUpdate?: (job: any) => void }): Promise<MischiefResult> => {
+    calls.push(req);
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      const id = `job-${calls.length}`;
+      client?.onUpdate?.({ id, polling_url: "", status: "pending" });
+      await new Promise((r) => setTimeout(r, opts.delayMs ?? 5));
+      if (opts.fail?.(req)) throw new MischiefError("provider error");
+      return {
+        job: { id, polling_url: "", status: "completed" },
+        video: new Uint8Array([9, 9, 9]),
+        costUsd: opts.cost === undefined ? 0.016 : opts.cost,
+        estimatedCostUsd: 0.015,
+        wallTimeMs: 20_000,
+        request: { prompt: req.prompt, duration: req.duration ?? 3, resolution: req.resolution ?? "480p", seed: req.seed },
+      };
+    } finally {
+      inFlight--;
+    }
+  };
+  return { fn, calls, maxInFlight: () => maxInFlight };
+}
+
+test("a swarm runs all eight moves, three at a time, and saves every clip", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const gen = fakeGenerate();
+    const { run, done } = await startSwarm(
+      { image: JPEG, mime: "image/jpeg", sceneNote: "  the goat   chews ", duration: 3, resolution: "480p" },
+      { store, budget: createBudget(), generate: gen.fn },
+    );
+    assert.equal(run.clips.length, 8);
+    await done;
+    assert.equal(gen.calls.length, 8);
+    assert.equal(gen.maxInFlight(), CONCURRENCY);
+    assert.ok(isSettled(run));
+    assert.ok(run.clips.every((c) => c.status === "done" && c.file === `${c.moveId}.mp4`));
+    // Same image, length and size for every clip: only the camera move changes.
+    assert.deepEqual(new Set(gen.calls.map((c) => `${c.duration}/${c.resolution}/${c.seed}`)).size, 1);
+    assert.equal(gen.calls[0]!.prompt, "Slow steady dolly push in toward the centre of the frame. the goat chews");
+    const dir = store.dir(run.id);
+    assert.deepEqual([...(await readFile(join(dir, "push-in.mp4")))], [9, 9, 9]);
+    assert.deepEqual([...(await readFile(join(dir, "start.jpg")))], [...JPEG]);
+    const saved = JSON.parse(await readFile(join(dir, "run.json"), "utf8"));
+    assert.equal(saved.clips[7].status, "done");
+    assert.deepEqual(billUsd(run), { clipsUsd: 0.128, finishUsd: 0, totalUsd: 0.128, estimated: false });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a failed clip is recorded, not retried, and the rest still finish", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const gen = fakeGenerate({ fail: (req) => req.prompt.startsWith(MOVES[2]!.prompt) });
+    const budget = createBudget();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate: gen.fn });
+    await done;
+    assert.equal(gen.calls.length, 8);
+    const failed = run.clips.filter((c) => c.status === "failed");
+    assert.deepEqual(failed.map((c) => c.moveId), ["pan-left"]);
+    assert.match(failed[0]!.error!, /provider error/);
+    // The failed job was accepted (it has a job id), so its estimate stays held.
+    assert.equal(budget.spentUsd, 0.016 * 7 + 0.015);
+    assert.equal(billUsd(run).clipsUsd, 0.112);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("unreported cost falls back to the estimate and says so", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: createBudget(), generate: fakeGenerate({ cost: null }).fn });
+    await done;
+    assert.deepEqual(billUsd(run), { clipsUsd: 0.12, finishUsd: 0, totalUsd: 0.12, estimated: true });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the spend guard is checked once for the whole swarm before anything runs", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const gen = fakeGenerate();
+    const budget = createBudget({ confirmAboveUsd: 0.1, hardStopUsd: 20, confirm: () => false });
+    await assert.rejects(startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate: gen.fn }), /not confirmed/);
+    assert.equal(gen.calls.length, 0);
+    assert.deepEqual(await store.list(), []);
+
+    const hard = createBudget({ hardStopUsd: 0.1 });
+    await assert.rejects(startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: hard, generate: gen.fn }), /hard stop/);
+    assert.equal(gen.calls.length, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("bad input fails before anything is saved or billed", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const gen = fakeGenerate();
+    await assert.rejects(startSwarm({ image: JPEG, mime: "image/gif" }, { store, budget: createBudget(), generate: gen.fn }), /Unsupported image type/);
+    await assert.rejects(startSwarm({ image: new Uint8Array(), mime: "image/jpeg" }, { store, budget: createBudget(), generate: gen.fn }), /empty/);
+    await assert.rejects(startSwarm({ image: JPEG, mime: "image/jpeg", duration: 4 as any }, { store, budget: createBudget(), generate: gen.fn }), /duration/);
+    assert.equal(gen.calls.length, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("starring needs a finished clip; Seedance finishes the starred one", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const budget = createBudget();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg", sceneNote: "leaves sway" }, { store, budget, generate: fakeGenerate().fn });
+    await assert.rejects(startFinish(run, { store, budget }), /Star a clip first/);
+    await done;
+    await assert.rejects(star(run, "nope", store), /No clip/);
+    await star(run, "orbit", store);
+    assert.equal(run.starred, "orbit");
+
+    const finishCalls: any[] = [];
+    const finish = async (req: any) => {
+      finishCalls.push(req);
+      return { job: { id: "sd-1", polling_url: "", status: "completed" as const }, video: new Uint8Array([7]), costUsd: 0.7, estimatedCostUsd: 0.756, wallTimeMs: 90_000 };
+    };
+    const started = await startFinish(run, { store, budget, finish });
+    assert.equal(run.finish?.status, "generating");
+    await assert.rejects(startFinish(run, { store, budget, finish }), /already running/);
+    await started.done;
+    assert.equal(finishCalls.length, 1);
+    assert.equal(finishCalls[0].prompt, promptFor(MOVES.find((m) => m.id === "orbit")!, "leaves sway"));
+    assert.equal(finishCalls[0].image, join(store.dir(run.id), "start.jpg"));
+    assert.equal(run.finish?.status, "done");
+    assert.ok(existsSync(join(store.dir(run.id), "final-orbit.mp4")));
+    assert.equal(billUsd(run).finishUsd, 0.7);
+
+    await star(run, null, store);
+    assert.equal(run.starred, null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a rejected Seedance submit gives its budget hold back", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const budget = createBudget();
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate: fakeGenerate().fn });
+    await done;
+    await star(run, "push-in", store);
+    const before = budget.spentUsd;
+    const { done: finished } = await startFinish(run, { store, budget, finish: async () => { throw new MischiefError("OpenRouter 400"); } });
+    await finished;
+    assert.equal(run.finish?.status, "failed");
+    assert.equal(budget.spentUsd, before);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the swarm estimate matches the price table", () => {
+  assert.equal(estimateSwarmUsd(3, "480p"), 0.12);
+  assert.equal(estimateSwarmUsd(5, "720p"), 0.4);
+});
+
+test("run ids cannot escape the runs folder", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    assert.throws(() => store.dir("../../etc"), /Bad run id/);
+    assert.equal(await store.get("../x"), undefined);
+  } finally {
+    await cleanup();
+  }
+});

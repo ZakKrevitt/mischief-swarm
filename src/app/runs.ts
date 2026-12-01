@@ -1,0 +1,158 @@
+/**
+ * Runs on disk. Each swarm is a folder under media/runs/<id>/ holding the start image,
+ * the clips and run.json, so a run survives a restart and the files can be shared as-is.
+ *
+ * A clip moves through one explicit state machine:
+ *   queued -> generating -> done
+ *                        -> failed
+ * The Seedance finish has its own: (none) -> generating -> done | failed.
+ */
+
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import type { Duration, Resolution } from "../mischief.ts";
+
+export type ClipStatus = "queued" | "generating" | "done" | "failed";
+export type FinishStatus = "generating" | "done" | "failed";
+
+export interface Clip {
+  moveId: string;
+  label: string;
+  prompt: string;
+  status: ClipStatus;
+  jobId?: string;
+  /** File name inside the run folder, once downloaded. */
+  file?: string;
+  /** Cost reported by OpenRouter, or null when it was not reported. */
+  costUsd?: number | null;
+  estimatedCostUsd: number;
+  wallTimeMs?: number;
+  error?: string;
+}
+
+export interface Finish {
+  model: string;
+  moveId: string;
+  prompt: string;
+  status: FinishStatus;
+  duration: number;
+  resolution: string;
+  jobId?: string;
+  file?: string;
+  costUsd?: number | null;
+  estimatedCostUsd: number;
+  wallTimeMs?: number;
+  error?: string;
+}
+
+export interface Run {
+  id: string;
+  createdAt: string;
+  /** File name of the start image inside the run folder. */
+  image: string;
+  sceneNote: string;
+  duration: Duration;
+  resolution: Resolution;
+  /** Sent with every clip. mischief does not promise the same clip for the same seed (probed), so it is a record, not a lock. */
+  seed: number;
+  /** True when the clips came from the offline mock, not from OpenRouter. */
+  mock: boolean;
+  clips: Clip[];
+  starred: string | null;
+  finish?: Finish;
+}
+
+/** A run is finished when no clip is still waiting or generating. */
+export function isSettled(run: Run): boolean {
+  return run.clips.every((c) => c.status === "done" || c.status === "failed");
+}
+
+/** What the run has cost so far: reported cost where known, the estimate otherwise. */
+export function billUsd(run: Run): { clipsUsd: number; finishUsd: number; totalUsd: number; estimated: boolean } {
+  let estimated = false;
+  let clipsUsd = 0;
+  for (const c of run.clips) {
+    if (c.status !== "done") continue;
+    if (typeof c.costUsd === "number") clipsUsd += c.costUsd;
+    else {
+      clipsUsd += c.estimatedCostUsd;
+      estimated = true;
+    }
+  }
+  let finishUsd = 0;
+  if (run.finish?.status === "done") {
+    if (typeof run.finish.costUsd === "number") finishUsd = run.finish.costUsd;
+    else {
+      finishUsd = run.finish.estimatedCostUsd;
+      estimated = true;
+    }
+  }
+  return { clipsUsd: round(clipsUsd), finishUsd: round(finishUsd), totalUsd: round(clipsUsd + finishUsd), estimated };
+}
+
+export function newRunId(now = new Date()): string {
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+  return `${stamp}-${randomBytes(2).toString("hex")}`;
+}
+
+/** Stores runs as JSON next to their media. Writes are atomic (temp file, then rename). */
+export class RunStore {
+  private cache = new Map<string, Run>();
+  private writes = new Map<string, Promise<void>>();
+
+  constructor(readonly root: string) {}
+
+  dir(id: string): string {
+    if (!/^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$/.test(id)) throw new Error(`Bad run id: ${id}`);
+    return join(this.root, id);
+  }
+
+  async create(run: Run, image: Uint8Array): Promise<Run> {
+    await mkdir(this.dir(run.id), { recursive: true });
+    await writeFile(join(this.dir(run.id), run.image), image);
+    await this.save(run);
+    return run;
+  }
+
+  async get(id: string): Promise<Run | undefined> {
+    const cached = this.cache.get(id);
+    if (cached) return cached;
+    let file: string;
+    try {
+      file = join(this.dir(id), "run.json");
+    } catch {
+      return undefined;
+    }
+    if (!existsSync(file)) return undefined;
+    const run = JSON.parse(await readFile(file, "utf8")) as Run;
+    this.cache.set(id, run);
+    return run;
+  }
+
+  async list(): Promise<Run[]> {
+    if (!existsSync(this.root)) return [];
+    const ids = (await readdir(this.root)).filter((n) => /^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$/.test(n));
+    const runs = await Promise.all(ids.map((id) => this.get(id)));
+    return runs.filter((r): r is Run => r !== undefined).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** Saves a run. Writes to the same run are queued so a slow write never lands after a newer one. */
+  save(run: Run): Promise<void> {
+    this.cache.set(run.id, run);
+    const previous = this.writes.get(run.id) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      const file = join(this.dir(run.id), "run.json");
+      const tmp = `${file}.${process.pid}.tmp`;
+      await writeFile(tmp, JSON.stringify(run, null, 2));
+      await rename(tmp, file);
+    });
+    this.writes.set(run.id, next.catch(() => {}));
+    return next;
+  }
+}
+
+function round(usd: number): number {
+  return Math.round(usd * 10_000) / 10_000;
+}
