@@ -91,7 +91,7 @@ export interface MischiefResult {
   video: Uint8Array;
   /** Cost reported by OpenRouter in USD, or null if it was not reported. */
   costUsd: number | null;
-  /** Cost from the price table, for when costUsd is null and for budgeting before a run. */
+  /** Cost from the price table, for when costUsd is null. */
   estimatedCostUsd: number;
   /** Submit to downloaded, in milliseconds. */
   wallTimeMs: number;
@@ -121,12 +121,12 @@ export type Phase = "prepare" | "submit" | "poll" | "job" | "download";
  * (https://openrouter.ai/docs/api_reference/videos.md#billing):
  *
  *   not_billed      nothing reached OpenRouter, a 4xx on submit, or the job ended
- *                   failed, cancelled or expired (the hold is usually released)
+ *                   failed, cancelled or expired (OpenRouter usually releases its hold)
  *   may_be_billed   a 5xx or network error on submit (the job may have started),
  *                   a poll timeout or poll error (the job may still finish), or a
  *                   download failure after the job completed (it was billed)
  *
- * When in doubt it answers may_be_billed, so a budget never undercounts.
+ * When in doubt it answers may_be_billed, so a cost total never undercounts.
  * A failed job can still be charged in rare cases (moderation); check
  * https://openrouter.ai/activity before assuming a retry is free.
  */
@@ -382,148 +382,6 @@ export function createBatchGuard(opts: { serverErrorsInRow?: number; mayBeBilled
   };
 }
 
-/** One clip's hold on the budget. Settle it with the real cost, or release it if nothing was billed. */
-export interface Reservation {
-  /** The clip finished: replace the estimate with the reported cost (null keeps the estimate). */
-  settle(actualUsd: number | null): void;
-  /** Nothing was billed: give the estimate back. */
-  release(): void;
-  /** The clip failed: release or keep the estimate according to billingOutcome(err). Returns which. */
-  fail(err: unknown): "not_billed" | "may_be_billed";
-}
-
-/** A batch's approved spend. Clips reserve from it; close() gives back what the batch did not use. */
-export interface Approval {
-  /** Approved spend not yet reserved by a clip. */
-  readonly remainingUsd: number;
-  /** The batch is over (finished, cancelled or stopped early): return its unused spend. */
-  close(): void;
-}
-
-/**
- * A spend guard for kits that run many clips.
- *
- *   const budget = createBudget({ confirm: askUser });
- *   const batch = await budget.approve(clips.length * estimateCostUsd(5, "480p"));  // asks once above $5
- *   const hold = budget.reserve(estimate, batch);                                   // before each submit
- *   try { const r = await generate(req); hold.settle(r.costUsd); }
- *   catch (err) {
- *     const job = resumableJob(err);
- *     if (job) { const r = await resume(job); hold.settle(r.costUsd); }             // keep the hold open
- *     // if resume() throws too, call hold.fail(thatError)
- *     else { hold.fail(err); throw err; }
- *   }
- *   batch.close();                                                                  // when the batch ends
- *
- * approve() commits the whole batch up front, so a second batch approved while the
- * first is still queued sees both, and an approved clip is never refused later.
- * The lines are checked against holds plus approved-but-unreserved commitments.
- * Once approve() is confirmed, the session is not asked again below the hard stop.
- * reserve() without an approval, or past what its approval has left, is checked
- * against both lines, so a kit cannot skip the question by accident.
- */
-export function createBudget(opts: {
-  confirmAboveUsd?: number;
-  hardStopUsd?: number;
-  confirm?: (plannedUsd: number) => Promise<boolean> | boolean;
-} = {}) {
-  const confirmAbove = opts.confirmAboveUsd ?? 5;
-  const hardStop = opts.hardStopUsd ?? 20;
-  let spent = 0; // holds: clips reserved, settled or kept
-  let committed = 0; // approved for batches, not yet reserved
-  let confirmed = false;
-  const approvals = new WeakMap<Approval, { remaining: number }>();
-
-  const totalWith = (extraUsd: number, what: string): number => {
-    const total = round(spent + committed + extraUsd);
-    if (total > hardStop) {
-      throw new MischiefError(`${what} would take spend to $${total}, past the $${hardStop} hard stop.`);
-    }
-    return total;
-  };
-
-  return {
-    /**
-     * Approve a planned batch up front, so the user is asked once, not mid-run.
-     * The amount is committed before confirm() is awaited, so overlapping batches
-     * are counted together. Call close() on the result when the batch ends.
-     */
-    async approve(plannedUsd: number): Promise<Approval> {
-      checkAmount(plannedUsd, "approve()");
-      const total = totalWith(plannedUsd, "This batch");
-      const state = { remaining: round(plannedUsd) };
-      committed = round(committed + state.remaining);
-      if (!confirmed && total > confirmAbove) {
-        let ok = false;
-        try {
-          ok = Boolean(opts.confirm && (await opts.confirm(total)));
-        } finally {
-          if (!ok) committed = round(committed - state.remaining);
-        }
-        if (!ok) throw new MischiefError(`Planned spend $${total} is over $${confirmAbove} and was not confirmed.`);
-        confirmed = true;
-      }
-      const approval: Approval = {
-        get remainingUsd() {
-          return state.remaining;
-        },
-        close() {
-          committed = round(committed - state.remaining);
-          state.remaining = 0;
-        },
-      };
-      approvals.set(approval, state);
-      return approval;
-    },
-
-    /** Hold the estimate for one clip before submitting it, drawing first from its batch's approval. */
-    reserve(estimateUsd: number, approval?: Approval): Reservation {
-      checkAmount(estimateUsd, "reserve()");
-      const state = approval ? approvals.get(approval) : undefined;
-      const covered = state ? Math.min(state.remaining, estimateUsd) : 0;
-      const extra = round(estimateUsd - covered);
-      if (extra > 0) {
-        const total = totalWith(extra, "The next clip");
-        if (!confirmed && total > confirmAbove) {
-          throw new MischiefError(`Stopping: the next clip would take spend past $${confirmAbove}. Call approve() with the planned total first.`);
-        }
-      }
-      if (state) {
-        state.remaining = round(state.remaining - covered);
-        committed = round(committed - covered);
-      }
-      spent = round(spent + estimateUsd);
-      let open = true;
-      const close = (actualUsd: number) => {
-        if (!open) return;
-        open = false;
-        spent = round(spent - estimateUsd + actualUsd);
-      };
-      return {
-        settle: (actualUsd) => {
-          if (actualUsd !== null) checkAmount(actualUsd, "settle()");
-          close(actualUsd ?? estimateUsd);
-        },
-        release: () => close(0),
-        fail: (err) => {
-          const outcome = billingOutcome(err);
-          close(outcome === "not_billed" ? 0 : estimateUsd);
-          return outcome;
-        },
-      };
-    },
-
-    /** Holds only: what clips have cost, or may have cost, so far. */
-    get spentUsd() {
-      return spent;
-    },
-    /** Approved for batches but not yet reserved by a clip. */
-    get committedUsd() {
-      return committed;
-    },
-  };
-}
-
 /** Runs fn over items with at most `limit` in flight. Results keep input order. */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
@@ -662,13 +520,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(signal.reason);
     }, { once: true });
   });
-}
-
-/** Budget amounts must be finite and not negative: NaN would turn every comparison off, a negative amount would raise the lines. */
-function checkAmount(usd: number, where: string): void {
-  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) {
-    throw new MischiefError(`${where} needs a finite amount of $0 or more, got ${usd}.`);
-  }
 }
 
 function round(usd: number): number {

@@ -22,9 +22,8 @@ mischief is image to video only: it needs a start image AND a prompt, is 16:9 on
 (other shapes are center-cropped), and returns 3 or 5 second clips at 480p or 720p.
 The API is async: POST /api/v1/videos, poll the polling_url until completed, then download
 /api/v1/videos/{id}/content?index=0 within 24 hours. Read the key from OPENROUTER_API_KEY
-in .env and never hardcode it. Run at most 3 clips at once. Check the planned total once
-before the batch (confirm above $5, hard stop at $20). Show the cost and wall time of every
-clip and the total. Never retry a submit automatically: each submit is a paid generation.
+in .env and never hardcode it. Run at most 3 clips at once, and stop the batch when
+createBatchGuard says so. Show the cost and wall time of every clip and the total. Never retry a submit automatically: each submit is a paid generation.
 ```
 
 ## Quickstart
@@ -63,7 +62,7 @@ npm run test-run -- --mock
 | 5 s at 720p | $0.40 |
 | Seedance 2.0 final, 5 s at 720p | about $0.76 |
 
-Every clip shows the cost OpenRouter reported and its wall time; the sheet shows the run total and the header shows what this session has spent. Spending past $5 in one session asks first, and $20 is a hard stop. Change both with `confirmAboveUsd` and `hardStopUsd` in `createApp`.
+Every clip shows the cost OpenRouter reported and its wall time, and the sheet shows the run total.
 
 The Seedance final is silent like the drafts (`generate_audio: false` in `src/app/seedance.ts`; the price is the same with sound). The Seedance price is an estimate (Seedance is billed per video token) until the job reports its real cost. Set `SEEDANCE_MODEL=bytedance/seedance-2.0-fast` in `.env` for a cheaper final.
 
