@@ -204,7 +204,7 @@ test("a run written by another process (npm run test-run) keeps updating in the 
       // This server restarted mid-run, so recovery marks the clip failed; the "CLI" then finishes it.
       assert.equal((await (await fetch(`${base}/api/runs/${id}`)).json()).clips[0].status, "failed");
       onDisk.clips[0].status = "done";
-      await new Promise((r) => setTimeout(r, 20)); // a later mtime than the server's own write
+      // No wait: a write in the same clock tick as the server's own must still be noticed.
       await writeFile(file, JSON.stringify(onDisk));
       const run = await (await fetch(`${base}/api/runs/${id}`)).json();
       assert.equal(run.clips[0].status, "done");

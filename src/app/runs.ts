@@ -118,7 +118,7 @@ export function newRunId(now = new Date()): string {
  * re-read whenever its run.json changes on disk, so a run still going in the CLI keeps updating.
  */
 export class RunStore {
-  private cache = new Map<string, { run: Run; mtimeMs: number }>();
+  private cache = new Map<string, { run: Run; version: string }>();
   private owned = new Set<string>();
   private writes = new Map<string, Promise<void>>();
 
@@ -148,10 +148,10 @@ export class RunStore {
       return undefined;
     }
     if (!existsSync(file)) return cached?.run;
-    const { mtimeMs } = await stat(file);
-    if (cached && cached.mtimeMs === mtimeMs) return cached.run;
+    const version = fileVersion(await stat(file));
+    if (cached && cached.version === version) return cached.run;
     const run = JSON.parse(await readFile(file, "utf8")) as Run;
-    this.cache.set(id, { run, mtimeMs });
+    this.cache.set(id, { run, version });
     return run;
   }
 
@@ -164,7 +164,7 @@ export class RunStore {
 
   /** Saves a run. Writes to the same run are queued so a slow write never lands after a newer one. */
   save(run: Run): Promise<void> {
-    const entry = { run, mtimeMs: this.cache.get(run.id)?.mtimeMs ?? 0 };
+    const entry = { run, version: this.cache.get(run.id)?.version ?? "" };
     this.cache.set(run.id, entry);
     const previous = this.writes.get(run.id) ?? Promise.resolve();
     const next = previous.then(async () => {
@@ -173,11 +173,19 @@ export class RunStore {
       await writeFile(tmp, JSON.stringify(run, null, 2));
       await rename(tmp, file);
       // Our own write is not a change from elsewhere: remember its time so get() keeps this object.
-      entry.mtimeMs = (await stat(file)).mtimeMs;
+      entry.version = fileVersion(await stat(file));
     });
     this.writes.set(run.id, next.catch(() => {}));
     return next;
   }
+}
+
+/**
+ * Identifies one write of run.json. mtime alone misses two writes in the same clock tick
+ * (coarse on some filesystems), so the inode (new on every atomic rename) and size count too.
+ */
+function fileVersion(st: { ino: number; size: number; mtimeMs: number }): string {
+  return `${st.ino}:${st.size}:${st.mtimeMs}`;
 }
 
 function round(usd: number): number {
