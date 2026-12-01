@@ -63,6 +63,9 @@ export function seedanceBody(req: SeedanceRequest, imageUrl: string) {
     duration: req.duration ?? SEEDANCE_DURATION,
     resolution: req.resolution ?? SEEDANCE_RESOLUTION,
     aspect_ratio: "16:9",
+    // Seedance 2.0 adds sound by default. The swarm's clips are silent, so the final is too;
+    // the price is the same either way. Set it to true for a final with sound.
+    generate_audio: false,
     seed: req.seed,
     frame_images: [{ type: "image_url", image_url: { url: imageUrl }, frame_type: "first_frame" }],
   };

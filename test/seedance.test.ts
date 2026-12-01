@@ -12,6 +12,7 @@ test("the Seedance body keeps the start frame, prompt and 16:9", () => {
   assert.equal(body.aspect_ratio, "16:9");
   assert.equal(body.duration, 5);
   assert.equal(body.resolution, "720p");
+  assert.equal(body.generate_audio, false);
   assert.equal(body.frame_images[0]!.frame_type, "first_frame");
 });
 

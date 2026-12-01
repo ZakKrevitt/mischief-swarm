@@ -63,7 +63,7 @@ npm run test-run -- --mock
 
 Every clip shows the cost OpenRouter reported and its wall time; the sheet shows the run total and the header shows what this session has spent. Spending past $5 in one session asks first, and $20 is a hard stop. Change both with `confirmAboveUsd` and `hardStopUsd` in `createApp`.
 
-The Seedance price is an estimate (Seedance is billed per video token) until the job reports its real cost. Set `SEEDANCE_MODEL=bytedance/seedance-2.0-fast` in `.env` for a cheaper final.
+The Seedance final is silent like the drafts (`generate_audio: false` in `src/app/seedance.ts`; the price is the same with sound). The Seedance price is an estimate (Seedance is billed per video token) until the job reports its real cost. Set `SEEDANCE_MODEL=bytedance/seedance-2.0-fast` in `.env` for a cheaper final.
 
 ## How it works
 
