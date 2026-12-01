@@ -184,7 +184,7 @@ test("a rejected Seedance submit gives its budget hold back", async () => {
     await done;
     await star(run, "push-in", store);
     const before = budget.spentUsd;
-    const { done: finished } = await startFinish(run, { store, budget, finish: async () => { throw new MischiefError("OpenRouter 400"); } });
+    const { done: finished } = await startFinish(run, { store, budget, finish: async () => { throw new MischiefError("OpenRouter 400", 400, undefined, undefined, "submit"); } });
     await finished;
     assert.equal(run.finish?.status, "failed");
     assert.equal(budget.spentUsd, before);
@@ -230,14 +230,17 @@ test("an accepted clip that fails later still counts in the bill; a rejected one
 test("failures release or keep their budget hold the way OpenRouter bills them", async () => {
   const job = (status: string) => ({ id: "j", polling_url: "", status }) as any;
   const cases: { name: string; accepted: boolean; err: unknown; free: boolean }[] = [
-    { name: "400 at submit", accepted: false, err: new MischiefError("bad", 400), free: true },
-    { name: "429 at submit", accepted: false, err: new MischiefError("slow down", 429), free: true },
-    { name: "503 at submit", accepted: false, err: new MischiefError("busy", 503), free: false },
-    { name: "network error at submit", accepted: false, err: new TypeError("fetch failed"), free: false },
-    { name: "job failed", accepted: true, err: new MischiefError("Job j failed", undefined, undefined, job("failed")), free: true },
-    { name: "job cancelled", accepted: true, err: new MischiefError("Job j cancelled", undefined, undefined, job("cancelled")), free: true },
-    { name: "poll timeout", accepted: true, err: new MischiefError("Timed out", undefined, undefined, job("in_progress")), free: false },
-    { name: "download error", accepted: true, err: new MischiefError("OpenRouter 500", 500), free: false },
+    // Errors carry the phase the shared client tags them with; billingOutcome decides from it.
+    { name: "400 at submit", accepted: false, err: new MischiefError("bad", 400, undefined, undefined, "submit"), free: true },
+    { name: "429 at submit", accepted: false, err: new MischiefError("slow down", 429, undefined, undefined, "submit"), free: true },
+    { name: "503 at submit", accepted: false, err: new MischiefError("busy", 503, undefined, undefined, "submit"), free: false },
+    { name: "network error at submit", accepted: false, err: new MischiefError("fetch failed", undefined, undefined, undefined, "submit"), free: false },
+    { name: "refused before sending", accepted: false, err: new MischiefError("bad image", undefined, undefined, undefined, "prepare"), free: true },
+    { name: "unknown error", accepted: false, err: new TypeError("fetch failed"), free: false },
+    { name: "job failed", accepted: true, err: new MischiefError("Job j failed", undefined, undefined, job("failed"), "job"), free: true },
+    { name: "job cancelled", accepted: true, err: new MischiefError("Job j cancelled", undefined, undefined, job("cancelled"), "job"), free: true },
+    { name: "poll timeout", accepted: true, err: new MischiefError("Timed out", undefined, undefined, job("in_progress"), "poll"), free: false },
+    { name: "download error", accepted: true, err: new MischiefError("OpenRouter 500", 500, undefined, job("completed"), "download"), free: false },
   ];
   for (const c of cases) {
     const { store, cleanup } = await tempStore();
@@ -321,6 +324,25 @@ test("a run another live process is still writing cannot be starred, so its next
     await assert.rejects(star(run, "push-in", store), /another process/);
     run.writerPid = process.pid; // this process's own run: starring mid-run is fine
     assert.equal((await star(run, "push-in", store)).starred, "push-in");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a bad key stops the rest of the swarm instead of failing every clip the same way", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    let calls = 0;
+    const generate = async (): Promise<MischiefResult> => {
+      calls++;
+      throw new MischiefError("OpenRouter 401 on POST /api/v1/videos: bad key", 401, undefined, undefined, "submit");
+    };
+    const { run, done } = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget: createBudget(), generate });
+    await done;
+    assert.equal(calls, CONCURRENCY); // only the first wave was sent
+    assert.ok(run.clips.every((c) => c.status === "failed"));
+    assert.equal(run.clips.filter((c) => c.error!.startsWith("Not sent:")).length, 8 - CONCURRENCY);
+    assert.equal(billUsd(run).clipsUsd, 0);
   } finally {
     await cleanup();
   }

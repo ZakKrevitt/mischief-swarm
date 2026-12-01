@@ -14,6 +14,7 @@ import {
   generate as mischiefGenerate,
   mapWithConcurrency,
   MischiefError,
+  shouldStopBatch,
   validateRequest,
   type ClientOptions,
   type Duration,
@@ -122,7 +123,16 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Prom
     deps.onChange?.(run);
   };
 
+  // A bad key, no credits or no access fails every later submit the same way: stop there.
+  let stopped: string | null = null;
   await mapWithConcurrency(run.clips, CONCURRENCY, async (clip) => {
+    if (stopped) {
+      clip.status = "failed";
+      clip.costUsd = 0;
+      clip.error = `Not sent: ${stopped}`;
+      await save();
+      return;
+    }
     let hold: Reservation;
     try {
       hold = deps.budget.reserve(clip.estimatedCostUsd);
@@ -162,6 +172,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Prom
       const outcome = recordFailure(clip, err, hold);
       clip.status = "failed";
       clip.error = failureMessage(err, outcome);
+      if (shouldStopBatch(err)) stopped ??= (err as Error).message;
     }
     await save();
   });
@@ -272,37 +283,20 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
 }
 
 /**
- * Whether a failure was billed, following OpenRouter's billing rules:
- *   free     a submit OpenRouter refused (4xx, or a local error before sending), or a job
- *            that ended failed, cancelled or expired. The hold is released, cost 0.
- *   known    the job completed and reported its cost before something later failed
- *            (writing the file). The hold was already settled with that cost.
- *   unknown  a 5xx or network error on submit, a poll timeout, or a download error: the job
- *            may have run and been billed. The hold keeps the estimate, cost null (estimated).
+ * Whether a failure was billed. The rules live in the shared client (billingOutcome in
+ * src/mischief.ts, from OpenRouter's billing docs); this only maps them onto a clip:
+ *   free     not_billed: refused before or at submit (4xx), or the job ended failed,
+ *            cancelled or expired. The hold is released, cost 0.
+ *   known    the job reported its cost before something later failed (writing the file).
+ *   unknown  may_be_billed: a 5xx or network error on submit, a poll timeout, or a
+ *            download error. The hold keeps the estimate, cost null (estimated).
  */
 export type FailureOutcome = "free" | "known" | "unknown";
 
-const UNBILLED_JOB_STATES = new Set(["failed", "cancelled", "expired"]);
-
-export function classifyFailure(err: unknown, accepted: boolean): FailureOutcome {
-  if (err instanceof MischiefError) {
-    if (err.job && UNBILLED_JOB_STATES.has(err.job.status)) return "free";
-    if (!accepted && err.status !== undefined && err.status >= 400 && err.status < 500) return "free";
-    if (!accepted && err.status === undefined && !err.job) return "free"; // refused locally, never sent
-  }
-  return "unknown";
-}
-
-function recordFailure(item: { jobId?: string; costUsd?: number | null }, err: unknown, hold: Reservation): FailureOutcome {
+function recordFailure(item: { costUsd?: number | null }, err: unknown, hold: Reservation): FailureOutcome {
   if (typeof item.costUsd === "number") return "known";
-  const outcome = classifyFailure(err, !!item.jobId);
-  if (outcome === "free") {
-    hold.release();
-    item.costUsd = 0;
-  } else {
-    hold.settle(null);
-    item.costUsd = null;
-  }
+  const outcome = hold.fail(err) === "not_billed" ? "free" : "unknown";
+  item.costUsd = outcome === "free" ? 0 : null;
   return outcome;
 }
 

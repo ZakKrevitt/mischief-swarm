@@ -40,7 +40,7 @@ function fakeOpenRouter(statuses: string[], opts: { failSubmit?: number; flakyPo
   return calls;
 }
 
-const fast = { apiKey: "test-key", pollIntervalMs: 1 };
+const fast = { apiKey: "test-key", pollIntervalMs: 1, retryBaseMs: 1 };
 
 test("generate submits, polls, downloads and reports cost", async () => {
   const calls = fakeOpenRouter(["in_progress", "completed"]);
