@@ -6,10 +6,9 @@ const els = {
   form: $("form"), file: $("file"), drop: $("drop"), dropText: $("drop-text"),
   imageError: $("image-error"), note: $("note"), duration: $("duration"), resolution: $("resolution"),
   run: $("run"), runError: $("run-error"), runsField: $("runs-field"), runs: $("runs"),
-  frames: $("frames"), bill: $("bill"), sceneNote: $("scene-note"), mode: $("mode"), spend: $("spend"),
+  frames: $("frames"), bill: $("bill"), sceneNote: $("scene-note"), mode: $("mode"),
   finish: $("finish"), finishText: $("finish-text"), finishButton: $("finish-button"), finishError: $("finish-error"),
   final: $("final"), finalVideo: $("final-video"), finalCaption: $("final-caption"),
-  confirm: $("confirm"), confirmText: $("confirm-text"),
 };
 
 let config;
@@ -116,24 +115,19 @@ els.form.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.runError.hidden = true;
   if (!image) return showImageError("Choose a start image first.");
-  await startRun(false);
+  await startRun();
 });
 
-async function startRun(confirmed) {
+async function startRun() {
   setBusy(true, "Starting…");
   try {
     const created = await api("/api/runs", {
       image: image.dataUrl, sceneNote: els.note.value, duration: Number(picked("duration")),
-      resolution: picked("resolution"), confirmed,
+      resolution: picked("resolution"),
     });
     showRun(created);
     refreshRuns();
   } catch (err) {
-    if (err.data?.needsConfirm && !confirmed) {
-      setBusy(false);
-      if (await askToSpend(err.message)) return startRun(true);
-      return;
-    }
     els.runError.textContent = err.message;
     els.runError.hidden = false;
   } finally {
@@ -147,12 +141,6 @@ function setBusy(on, label) {
   els.run.setAttribute("aria-busy", String(on));
   if (on) els.run.textContent = label;
   else updateRunButton();
-}
-
-function askToSpend(text) {
-  els.confirmText.textContent = text;
-  els.confirm.showModal();
-  return new Promise((resolve) => els.confirm.addEventListener("close", () => resolve(els.confirm.returnValue === "ok"), { once: true }));
 }
 
 async function loadInputs(r) {
@@ -176,7 +164,7 @@ function showRun(next, withInputs = false) {
 function schedulePoll() {
   clearTimeout(pollTimer);
   const active = !run.settled || run.finish?.status === "generating";
-  if (!active) return refreshConfig();
+  if (!active) return;
   pollTimer = setTimeout(async () => {
     try {
       const latest = await api(`/api/runs/${run.id}`);
@@ -364,27 +352,24 @@ async function toggleStar(moveId) {
   }
 }
 
-els.finishButton.addEventListener("click", () => finish(false));
+els.finishButton.addEventListener("click", () => finish());
 
-async function finish(confirmed) {
+async function finish() {
   els.finishButton.disabled = true;
   els.finishButton.setAttribute("aria-busy", "true");
   els.finishButton.textContent = "Sending to Seedance…";
   try {
-    run = await api(`/api/runs/${run.id}/finish`, { confirmed });
+    run = await api(`/api/runs/${run.id}/finish`, {});
     render();
     schedulePoll();
   } catch (err) {
-    if (err.data?.needsConfirm && !confirmed && (await askToSpend(err.message))) return finish(true);
     render();
-    if (!err.data?.needsConfirm) {
-      els.finishError.textContent = err.message;
-      els.finishError.hidden = false;
-    }
+    els.finishError.textContent = err.message;
+    els.finishError.hidden = false;
   }
 }
 
-// Earlier runs and session spend
+// Earlier runs
 
 async function refreshRuns() {
   const runs = await api("/api/runs").catch(() => []);
@@ -410,14 +395,8 @@ els.runs.addEventListener("change", async () => {
   showRun(await api(`/api/runs/${els.runs.value}`), true);
 });
 
-async function refreshConfig() {
-  config = await api("/api/config");
-  const b = config.budget;
-  els.spend.textContent = config.mock ? "Mock mode spends nothing" : `Spent this session ${usd(b.spentUsd)} of ${usd(b.hardStopUsd)} limit`;
-}
-
 async function boot() {
-  await refreshConfig();
+  config = await api("/api/config");
   els.mode.hidden = !config.mock;
   els.mode.textContent = "Mock: no API calls";
   if (!config.mock && !config.hasKey) {

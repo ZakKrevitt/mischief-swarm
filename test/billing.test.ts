@@ -5,7 +5,6 @@ import {
   MischiefError,
   billingOutcome,
   createBatchGuard,
-  createBudget,
   download,
   generate,
   resumableJob,
@@ -42,25 +41,19 @@ async function failure(promise: Promise<unknown>): Promise<MischiefError> {
   throw new Error("expected a failure");
 }
 
-test("4xx on submit is not billed and releases the hold", async () => {
+test("4xx on submit is not billed", async () => {
   fake(({ method }) => (method === "POST" ? new Response('{"error":{"message":"bad duration"}}', { status: 400 }) : pending()));
   const err = await failure(generate({ image: PNG, prompt: "drift" }, fast));
   assert.equal(err.phase, "submit");
   assert.equal(billingOutcome(err), "not_billed");
-  const budget = createBudget();
-  assert.equal(budget.reserve(0.015).fail(err), "not_billed");
-  assert.equal(budget.spentUsd, 0);
 });
 
-test("5xx on submit may be billed, keeps the hold, and says to check activity", async () => {
+test("5xx on submit may be billed and says to check activity", async () => {
   const calls = fake(({ method }) => (method === "POST" ? new Response("upstream", { status: 502 }) : pending()));
   const err = await failure(generate({ image: PNG, prompt: "drift" }, fast));
   assert.equal(submits(calls), 1, "a submit is never retried");
   assert.equal(billingOutcome(err), "may_be_billed");
   assert.match(err.message, /openrouter\.ai\/activity/);
-  const budget = createBudget();
-  budget.reserve(0.015).fail(err);
-  assert.equal(budget.spentUsd, 0.015);
 });
 
 test("a network error on submit may be billed too", async () => {
@@ -73,18 +66,16 @@ test("a network error on submit may be billed too", async () => {
   assert.equal(billingOutcome(err), "may_be_billed");
 });
 
-test("a job that ends failed, cancelled or expired releases the hold", async () => {
+test("a job that ends failed, cancelled or expired is not billed", async () => {
   for (const status of ["failed", "cancelled", "expired"]) {
     fake(({ method }) => (method === "POST" ? pending() : Response.json({ id: ID, polling_url: `/api/v1/videos/${ID}`, status })));
     const err = await failure(generate({ image: PNG, prompt: "drift" }, fast));
     assert.equal(err.phase, "job");
-    const budget = createBudget();
-    assert.equal(budget.reserve(0.015).fail(err), "not_billed", status);
-    assert.equal(budget.spentUsd, 0);
+    assert.equal(billingOutcome(err), "not_billed", status);
   }
 });
 
-test("a poll timeout keeps the hold and can be resumed without a new submit", async () => {
+test("a poll timeout may be billed and can be resumed without a new submit", async () => {
   const calls = fake(({ method }) => pending());
   const err = await failure(generate({ image: PNG, prompt: "drift" }, { ...fast, timeoutMs: 20 }));
   assert.equal(err.phase, "poll");
@@ -104,7 +95,7 @@ test("a short outage while polling does not fail the clip", async () => {
   assert.equal(submits(calls), 1);
 });
 
-test("a download failure after completion keeps the hold and resumes without paying again", async () => {
+test("a download failure after completion may be billed and resumes without paying again", async () => {
   let outage = true;
   const calls = fake(({ method, url }) => {
     if (method === "POST") return pending();
@@ -196,7 +187,7 @@ test("the batch guard counts network errors, ignores free failures, and stops at
 test("the batch guard also stops an on-and-off outage and a 429 storm", () => {
   const serverError = new MischiefError("bad gateway", 502, undefined, undefined, "submit");
   const guard = createBatchGuard();
-  // Fail, fail, succeed never trips "in a row", so the total cap stops it at the 5th billable failure.
+  // Fail, fail, succeed never trips "in a row", so the batch total stops it at the 5th billable failure.
   const pattern = [false, false, true, false, false, true, false];
   const stops = pattern.map((ok) => (ok ? (guard.succeeded(), false) : guard.failed(serverError)));
   assert.deepEqual(stops, [false, false, false, false, false, false, true]);

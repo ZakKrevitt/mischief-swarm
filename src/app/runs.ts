@@ -83,7 +83,7 @@ export function isSettled(run: Run): boolean {
 }
 
 /**
- * What the run has cost so far, matching the spend guard:
+ * What the run has cost so far:
  *   done                  the reported cost, or the estimate when none came back
  *   failed, costUsd 0     free (refused at submit, or the job failed, was cancelled or expired)
  *   failed, costUsd null  may have been billed (server error, timeout, download error): the estimate

@@ -96,17 +96,12 @@ test("bad requests get a clear 400 and paths cannot escape", async () => {
   });
 });
 
-test("above the confirm line the page must confirm, and the hard stop holds", async () => {
-  await withServer({ mock: false, confirmAboveUsd: 0.1, hardStopUsd: 0.2 }, async (base) => {
-    const first = await post(`${base}/api/runs`, { image: JPEG_DATA_URL });
-    assert.equal(first.status, 409);
-    assert.equal((await first.json()).needsConfirm, true);
-    const confirmed = await post(`${base}/api/runs`, { image: JPEG_DATA_URL, confirmed: true });
-    assert.equal(confirmed.status, 201);
-    await settled(base, (await confirmed.json()).id);
-    const second = await post(`${base}/api/runs`, { image: JPEG_DATA_URL, confirmed: true });
-    assert.equal(second.status, 400);
-    assert.match((await second.json()).error, /hard stop/);
+test("real mode starts a run straight away", async () => {
+  await withServer({ mock: false }, async (base) => {
+    const res = await post(`${base}/api/runs`, { image: JPEG_DATA_URL });
+    assert.equal(res.status, 201);
+    const run = await settled(base, (await res.json()).id);
+    assert.equal(run.bill.clipsUsd, 0.12);
   });
 });
 
@@ -122,16 +117,6 @@ test("without a key, real mode refuses to run and says how to fix it", async () 
   } finally {
     if (saved !== undefined) process.env.OPENROUTER_API_KEY = saved;
   }
-});
-
-test("mock mode has no spend limits, since it spends nothing", async () => {
-  await withServer({ mock: true, confirmAboveUsd: 0.1, hardStopUsd: 0.2 }, async (base) => {
-    for (let i = 0; i < 3; i++) {
-      const res = await post(`${base}/api/runs`, { image: JPEG_DATA_URL });
-      assert.equal(res.status, 201);
-      await settled(base, (await res.json()).id);
-    }
-  });
 });
 
 /** A raw request, so the test can set Host and Origin the way a browser on another site would. */
@@ -151,7 +136,7 @@ test("another website cannot start a paid run", async () => {
   const counting = async (req: MischiefRequest) => (calls++, generate(req));
   await withServer({ mock: false, generate: counting }, async (base) => {
     const host = new URL(base).host;
-    const body = JSON.stringify({ image: JPEG_DATA_URL, confirmed: true });
+    const body = JSON.stringify({ image: JPEG_DATA_URL });
     // A plain HTML form can send text/plain, and its Origin is the other site.
     assert.equal(await raw(base, "/api/runs", { Host: host, Origin: "https://evil.example", "Content-Type": "text/plain" }, body), 403);
     assert.equal(await raw(base, "/api/runs", { Host: host, Origin: "null", "Content-Type": "application/json" }, body), 403);
@@ -178,7 +163,7 @@ test("a mock run cannot be finished by a real server, so a 'free' button never s
     });
     let finishes = 0;
     await withServer({ mediaRoot: dir, mock: false, finish: async () => (finishes++, finish()) }, async (base) => {
-      const res = await post(`${base}/api/runs/${id}/finish`, { confirmed: true });
+      const res = await post(`${base}/api/runs/${id}/finish`, {});
       assert.equal(res.status, 409);
       assert.match((await res.json()).error, /mock mode/);
     });

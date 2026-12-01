@@ -16,8 +16,7 @@ import { appendFile, readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { createInterface } from "node:readline/promises";
-import { createBudget, estimateCostUsd, type Duration, type Resolution } from "../src/mischief.ts";
+import { estimateCostUsd, type Duration, type Resolution } from "../src/mischief.ts";
 import { RunStore, billUsd } from "../src/app/runs.ts";
 import { estimateSwarmUsd, startSwarm } from "../src/app/swarm.ts";
 import { mockGenerate } from "../src/app/mock.ts";
@@ -50,21 +49,12 @@ if (!values.mock && !process.env.OPENROUTER_API_KEY) {
 console.log(`swarm: ${image}, 8 moves, ${duration} s at ${resolution}, about $${estimateSwarmUsd(duration, resolution)}${values.mock ? " (mock, nothing billed)" : ""}`);
 if (sceneNote) console.log(`scene note: ${sceneNote}`);
 
-const budget = createBudget({
-  confirm: async (planned) => {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await rl.question(`This would spend $${planned} this session. Go ahead? [y/N] `);
-    rl.close();
-    return /^y(es)?$/i.test(answer.trim());
-  },
-});
 const store = new RunStore(join("media", "runs"));
 const started = Date.now();
 const { run, done } = await startSwarm(
   { image: new Uint8Array(await readFile(image)), mime, sceneNote, duration, resolution },
   {
     store,
-    budget,
     mock: values.mock,
     generate: values.mock ? mockGenerate : undefined,
     onChange: (r) => {

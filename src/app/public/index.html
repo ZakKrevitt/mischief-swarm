@@ -14,7 +14,6 @@
   <header class="bar">
     <a class="name" href="/">mischief swarm</a>
     <span class="mode" id="mode" hidden></span>
-    <span class="spend" id="spend" aria-live="polite"></span>
   </header>
 
   <main class="layout">
@@ -81,17 +80,6 @@
       </div>
     </section>
   </main>
-
-  <dialog id="confirm" aria-labelledby="confirm-title">
-    <form method="dialog">
-      <h2 id="confirm-title">Spend past the limit?</h2>
-      <p id="confirm-text"></p>
-      <div class="dialog-actions">
-        <button value="cancel" class="secondary">Cancel</button>
-        <button value="ok" class="primary" id="confirm-ok">Spend and run</button>
-      </div>
-    </form>
-  </dialog>
 
   <svg width="0" height="0" aria-hidden="true" style="position:absolute">
     <symbol id="star" viewBox="0 0 24 24"><path d="M12 3.2l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6-4.5-4.2 6.1-.7z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>

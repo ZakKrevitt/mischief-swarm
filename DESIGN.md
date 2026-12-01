@@ -23,7 +23,7 @@ These were chosen by the builder from the brief, not picked by the owner. Change
 
 - Type: Bricolage Grotesque from Google Fonts, upright only, 400 to 650. Tabular numerals for every cost and time. No monospace.
 - Spacing: 8 px inside a group, 24 px between groups, 40 px between panel and sheet.
-- Components: native HTML controls (button, radio inputs as a segmented control, select, textarea, file input, dialog). The kit has no framework and no runtime dependencies by design, so a component library would be the largest thing in it; native elements keep their built-in accessibility.
+- Components: native HTML controls (button, radio inputs as a segmented control, select, textarea, file input). The kit has no framework and no runtime dependencies by design, so a component library would be the largest thing in it; native elements keep their built-in accessibility.
 
 ## Screen spec
 
@@ -31,8 +31,7 @@ These were chosen by the builder from the brief, not picked by the owner. Change
 - Primary action (panel): "Run 8 camera moves · $0.12", the price follows Length and Quality.
 - Primary action (sheet, after a run): "Finish in Seedance · about $0.76", enabled once a clip is starred.
 - Decision order: Start image, What should move (optional), Length, Quality, Run. Earlier runs sit below, apart.
-- Behind a step: the spend confirmation, a native dialog, only when a run would cross the session confirm line.
-- Actions: panel primary right after the last input, full width. Dialog actions trailing, Cancel then the primary.
+- Actions: panel primary right after the last input, full width.
 - States:
   - Empty: the eight frames show their move names and prompts before any spend, so the visitor can read what each clip will do. The bill says "Choose a start image to begin".
   - Image chosen: the frames show the still, the prompts include the scene note as it is typed.

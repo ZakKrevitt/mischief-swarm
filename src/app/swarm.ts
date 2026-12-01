@@ -1,15 +1,14 @@
 /**
  * The swarm: one start image, eight camera moves, three clips in flight at a time.
  *
- * startSwarm() saves the run, checks the spend guard once for all eight clips, then
- * generates in the background and saves run.json after every change, so the web page
- * (or a script) can watch it by reading the run.
+ * startSwarm() saves the run, then generates in the background and saves run.json
+ * after every change, so the web page (or a script) can watch it by reading the run.
  */
 
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
 import {
-  createBudget,
+  billingOutcome,
   estimateCostUsd,
   generate as mischiefGenerate,
   mapWithConcurrency,
@@ -21,8 +20,6 @@ import {
   type Duration,
   type MischiefRequest,
   type MischiefResult,
-  type Approval,
-  type Reservation,
   type Resolution,
   DEFAULT_DURATION,
   DEFAULT_RESOLUTION,
@@ -42,7 +39,6 @@ import {
 export const CONCURRENCY = 3;
 
 export type GenerateFn = (req: MischiefRequest, opts?: ClientOptions) => Promise<MischiefResult>;
-export type Budget = ReturnType<typeof createBudget>;
 
 export interface SwarmInput {
   image: Uint8Array;
@@ -58,7 +54,6 @@ export interface SwarmInput {
 
 export interface SwarmDeps {
   store: RunStore;
-  budget: Budget;
   /** Defaults to the real mischief client. Tests and mock mode pass their own. */
   generate?: GenerateFn;
   clientOptions?: ClientOptions;
@@ -75,8 +70,7 @@ export function estimateSwarmUsd(duration: Duration = DEFAULT_DURATION, resoluti
 const EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 
 /**
- * Creates the run and starts generating. Resolves once the run is saved and the spend
- * guard has passed; `done` resolves when every clip has finished or failed.
+ * Creates the run and starts generating. Resolves once the run is saved; `done` resolves when every clip has finished or failed.
  */
 export async function startSwarm(input: SwarmInput, deps: SwarmDeps): Promise<{ run: Run; done: Promise<Run> }> {
   const duration = input.duration ?? DEFAULT_DURATION;
@@ -88,9 +82,6 @@ export async function startSwarm(input: SwarmInput, deps: SwarmDeps): Promise<{ 
 
   const moves = input.moves ?? MOVES;
   const perClip = estimateCostUsd(duration, resolution);
-  // One check for the whole batch, so the user is asked once, before anything is billed.
-  // The approval commits the batch, so a second swarm started meanwhile counts this one's queued clips.
-  const batch = await deps.budget.approve(estimateSwarmUsd(duration, resolution, moves.length));
 
   const sceneNote = (input.sceneNote ?? "").trim().slice(0, 400);
   const run: Run = {
@@ -111,20 +102,14 @@ export async function startSwarm(input: SwarmInput, deps: SwarmDeps): Promise<{ 
     })),
     starred: null,
   };
-  try {
-    await deps.store.create(run, input.image);
-  } catch (err) {
-    batch.close();
-    throw err;
-  }
+  await deps.store.create(run, input.image);
   deps.onChange?.(run);
 
-  // Whatever the batch did not use (clips refused, or stopped early) goes back when it ends.
-  const done = generateClips(run, input.image, deps, batch).finally(() => batch.close());
+  const done = generateClips(run, input.image, deps);
   return { run, done };
 }
 
-async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch: Approval): Promise<Run> {
+async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Promise<Run> {
   const generate = deps.generate ?? mischiefGenerate;
   const dir = deps.store.dir(run.id);
   const save = async () => {
@@ -148,21 +133,11 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       await saveOrLog();
       return;
     }
-    let hold: Reservation;
-    try {
-      hold = deps.budget.reserve(clip.estimatedCostUsd, batch);
-    } catch (err) {
-      clip.status = "failed";
-      clip.error = (err as Error).message;
-      await saveOrLog();
-      return;
-    }
     clip.status = "generating";
     try {
       await save();
     } catch (err) {
-      // Nothing was sent yet: give the hold back rather than leave it open and the clip stuck.
-      hold.release();
+      // Nothing was sent yet: say so rather than leave the clip stuck.
       clip.status = "failed";
       clip.costUsd = 0;
       clip.error = `Not sent: could not save the run (${(err as Error).message}).`;
@@ -183,7 +158,6 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       );
       guard.succeeded();
       // Record the charge before writing the file, so a failed write still shows what was billed.
-      hold.settle(result.costUsd);
       clip.jobId = result.job.id;
       clip.costUsd = result.costUsd;
       clip.wallTimeMs = result.wallTimeMs;
@@ -194,7 +168,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch
       clip.status = "done";
     } catch (err) {
       // Nothing is retried: every submit is a paid generation.
-      const outcome = recordFailure(clip, err, hold);
+      const outcome = recordFailure(clip, err);
       clip.status = "failed";
       clip.error = failureMessage(err, outcome);
       if (guard.failed(err)) {
@@ -225,7 +199,6 @@ export type FinishFn = (req: SeedanceRequest, opts?: ClientOptions) => Promise<S
 
 export interface FinishDeps {
   store: RunStore;
-  budget: Budget;
   /** Defaults to the real Seedance call. Tests and mock mode pass their own. */
   finish?: FinishFn;
   clientOptions?: ClientOptions;
@@ -245,9 +218,6 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
 
   const model = deps.model ?? seedanceModel();
   const estimate = estimateSeedanceUsd(model, SEEDANCE_DURATION, SEEDANCE_RESOLUTION);
-  const approval = await deps.budget.approve(estimate);
-  const hold = deps.budget.reserve(estimate, approval);
-  approval.close(); // one clip: the hold now carries the whole amount
 
   // Keep an earlier finish (its take and its charge) instead of replacing it.
   if (run.finish) run.pastFinishes = [...(run.pastFinishes ?? []), run.finish];
@@ -267,8 +237,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
   try {
     await deps.store.save(run);
   } catch (err) {
-    // Nothing was sent yet: give the hold back and say so, rather than leave it open.
-    hold.release();
+    // Nothing was sent yet: say so, rather than leave the finish stuck.
     finish.status = "failed";
     finish.costUsd = 0;
     finish.error = `Not sent: could not save the run (${(err as Error).message}).`;
@@ -299,7 +268,6 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
           },
         },
       );
-      hold.settle(result.costUsd);
       finish.jobId = result.job.id;
       finish.costUsd = result.costUsd;
       finish.wallTimeMs = result.wallTimeMs;
@@ -310,7 +278,7 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
       }
       finish.status = "done";
     } catch (err) {
-      const outcome = recordFailure(finish, err, hold);
+      const outcome = recordFailure(finish, err);
       finish.status = "failed";
       finish.error = failureMessage(err, outcome);
     }
@@ -325,16 +293,16 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
  * Whether a failure was billed. The rules live in the shared client (billingOutcome in
  * src/mischief.ts, from OpenRouter's billing docs); this only maps them onto a clip:
  *   free     not_billed: refused before or at submit (4xx), or the job ended failed,
- *            cancelled or expired. The hold is released, cost 0.
+ *            cancelled or expired. Cost 0.
  *   known    the job reported its cost before something later failed (writing the file).
  *   unknown  may_be_billed: a 5xx or network error on submit, a poll timeout, or a
- *            download error. The hold keeps the estimate, cost null (estimated).
+ *            download error. Cost null, so the run total counts the estimate.
  */
 export type FailureOutcome = "free" | "known" | "unknown";
 
-function recordFailure(item: { costUsd?: number | null }, err: unknown, hold: Reservation): FailureOutcome {
+function recordFailure(item: { costUsd?: number | null }, err: unknown): FailureOutcome {
   if (typeof item.costUsd === "number") return "known";
-  const outcome = hold.fail(err) === "not_billed" ? "free" : "unknown";
+  const outcome = billingOutcome(err) === "not_billed" ? "free" : "unknown";
   item.costUsd = outcome === "free" ? 0 : null;
   return outcome;
 }

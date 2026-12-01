@@ -8,10 +8,10 @@
  * API
  *   GET  /api/config               moves, prices, mode
  *   GET  /api/runs                 earlier runs, newest first
- *   POST /api/runs                 { image: dataURL, sceneNote, duration, resolution, confirmed? }
+ *   POST /api/runs                 { image: dataURL, sceneNote, duration, resolution }
  *   GET  /api/runs/:id             one run, polled by the page while clips generate
  *   POST /api/runs/:id/star        { moveId | null }
- *   POST /api/runs/:id/finish      { confirmed? }   Seedance final take of the starred clip
+ *   POST /api/runs/:id/finish      Seedance final take of the starred clip
  *   GET  /media/runs/:id/:file     start image and clips (supports Range for video)
  */
 
@@ -27,13 +27,12 @@ import {
   MischiefError,
   PRICE_PER_SECOND_USD,
   RESOLUTIONS,
-  createBudget,
   type Duration,
   type Resolution,
 } from "../mischief.ts";
 import { MOVES } from "./moves.ts";
 import { RunStore, billUsd, isSettled, recoverInterrupted, writtenElsewhere, type Run } from "./runs.ts";
-import { CONCURRENCY, estimateSwarmUsd, startFinish, startSwarm, star, type FinishFn, type GenerateFn } from "./swarm.ts";
+import { CONCURRENCY, startFinish, startSwarm, star, type FinishFn, type GenerateFn } from "./swarm.ts";
 import { SEEDANCE_DURATION, SEEDANCE_RESOLUTION, estimateSeedanceUsd, seedanceModel } from "./seedance.ts";
 
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "public");
@@ -44,29 +43,11 @@ export interface ServerOptions {
   mock?: boolean;
   generate?: GenerateFn;
   finish?: FinishFn;
-  confirmAboveUsd?: number;
-  hardStopUsd?: number;
 }
-
-/** A spend guard failure the page can resolve by asking the user, as opposed to a hard stop. */
-class NeedsConfirm extends Error {}
 
 export function createApp(opts: ServerOptions = {}) {
   const mediaRoot = resolve(opts.mediaRoot ?? "media");
   const store = new RunStore(join(mediaRoot, "runs"));
-  const confirmAbove = opts.confirmAboveUsd ?? 5;
-  const hardStop = opts.hardStopUsd ?? 20;
-  // One guard for the life of the server: every swarm and finish counts toward it.
-  let confirmNext = false;
-  // Mock mode spends nothing, so it gets no spend limits; the page still shows what runs would cost.
-  const budget = createBudget({
-    confirmAboveUsd: opts.mock ? Infinity : confirmAbove,
-    hardStopUsd: opts.mock ? Infinity : hardStop,
-    confirm: () => {
-      if (confirmNext) return true;
-      throw new NeedsConfirm();
-    },
-  });
 
   // Runs left generating by an earlier server process can never finish; settle them first.
   const ready = recoverInterrupted(store).catch((err) => console.error("Could not check earlier runs:", err));
@@ -112,7 +93,6 @@ export function createApp(opts: ServerOptions = {}) {
           resolution: SEEDANCE_RESOLUTION,
           estimatedUsd: estimateSeedanceUsd(),
         },
-        budget: { confirmAboveUsd: confirmAbove, hardStopUsd: hardStop, spentUsd: budget.spentUsd },
       });
     }
 
@@ -129,11 +109,9 @@ export function createApp(opts: ServerOptions = {}) {
       const { mime, bytes } = parseDataUrl(body.image);
       const duration = Number(body.duration ?? DEFAULT_DURATION) as Duration;
       const resolution = (body.resolution ?? DEFAULT_RESOLUTION) as Resolution;
-      const { run } = await guarded(body.confirmed, () =>
-        startSwarm(
-          { image: bytes, mime, sceneNote: String(body.sceneNote ?? ""), duration, resolution },
-          { store, budget, mock: opts.mock, generate: opts.generate },
-        ),
+      const { run } = await startSwarm(
+        { image: bytes, mime, sceneNote: String(body.sceneNote ?? ""), duration, resolution },
+        { store, mock: opts.mock, generate: opts.generate },
       );
       return json(res, 201, view(run));
     }
@@ -149,7 +127,6 @@ export function createApp(opts: ServerOptions = {}) {
         return json(res, 200, view(run));
       }
       if (method === "POST" && runMatch[2] === "/finish") {
-        const body = await readJson(req);
         // The page prices the finish from run.mock, so a mock run must never reach a real finish (or the reverse).
         if (run.mock !== !!opts.mock) {
           return json(res, 409, {
@@ -159,7 +136,7 @@ export function createApp(opts: ServerOptions = {}) {
           });
         }
         if (!opts.mock && !process.env.OPENROUTER_API_KEY) return json(res, 400, { error: "OPENROUTER_API_KEY is not set." });
-        await guarded(body.confirmed, () => startFinish(run, { store, budget, finish: opts.finish }));
+        await startFinish(run, { store, finish: opts.finish });
         return json(res, 202, view(run));
       }
     }
@@ -183,25 +160,8 @@ export function createApp(opts: ServerOptions = {}) {
     return json(res, 404, { error: "Not found." });
   }
 
-  /** Runs a step through the spend guard, letting one confirmed request past the confirm line. */
-  async function guarded<T>(confirmed: unknown, fn: () => Promise<T>): Promise<T> {
-    confirmNext = confirmed === true;
-    try {
-      return await fn();
-    } finally {
-      confirmNext = false;
-    }
-  }
-
   return createServer((req, res) => {
     handle(req, res).catch((err: unknown) => {
-      if (err instanceof NeedsConfirm) {
-        return json(res, 409, {
-          error: `This would take spend this session past $${confirmAbove}. Confirm to go ahead.`,
-          needsConfirm: true,
-          spentUsd: budget.spentUsd,
-        });
-      }
       const status = err instanceof BadRequest || err instanceof MischiefError ? 400 : 500;
       if (status === 500) console.error(err);
       json(res, status, { error: (err as Error).message });

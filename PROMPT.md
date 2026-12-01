@@ -14,7 +14,6 @@ mischief is image to video only: it needs a start image AND a prompt, is 16:9 on
 (other shapes are center-cropped), and returns 3 or 5 second clips at 480p or 720p.
 The API is async: POST /api/v1/videos, poll the polling_url until completed, then download
 /api/v1/videos/{id}/content?index=0 within 24 hours. Read the key from OPENROUTER_API_KEY
-in .env and never hardcode it. Run at most 3 clips at once. Check the planned total once
-before the batch (confirm above $5, hard stop at $20). Show the cost and wall time of every
-clip and the total. Never retry a submit automatically: each submit is a paid generation.
+in .env and never hardcode it. Run at most 3 clips at once, and stop the batch when
+createBatchGuard says so. Show the cost and wall time of every clip and the total. Never retry a submit automatically: each submit is a paid generation.
 ```

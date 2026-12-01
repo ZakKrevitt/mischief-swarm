@@ -9,7 +9,7 @@ A small web app on [tbc/mischief-1](https://openrouter.ai/tbc/mischief-1): one s
 ```text
 src/mischief.ts        the shared client, copied unchanged from mischief-template
 src/app/moves.ts       the eight camera moves and how a prompt is built from move + scene note
-src/app/swarm.ts       startSwarm (8 clips, 3 at a time, spend guard) and startFinish (Seedance)
+src/app/swarm.ts       startSwarm (8 clips, 3 at a time, batch guard) and startFinish (Seedance)
 src/app/runs.ts        Run and Clip types, the clip state machine, run.json on disk, the bill
 src/app/seedance.ts    the Seedance submit body and cost estimate; poll/download reuse mischief.ts
 src/app/mock.ts        fake clips cut from the still with ffmpeg, for npm run dev:mock
@@ -26,7 +26,7 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 - Image and prompt are both required. Every clip sends a prompt: the move, then the optional scene note.
 - 16:9 only. Other shapes are center-cropped by the model; the page crops in the browser first so the preview shows the real frame.
 - 3 or 5 s, 480p (832x480) or 720p (1280x720), 16 fps, no audio. Default 3 s at 480p.
-- 0.5 cents per second at 480p, 1 cent at 720p. A swarm of eight is $0.12 (3 s, 480p) to $0.40 (5 s, 720p).
+- 0.5 cents per second at 480p, 1 cent at 720p. One clip is $0.015 (3 s, 480p) to $0.05 (5 s, 720p); a swarm of eight is $0.12 to $0.40.
 - 16 to 27 s per clip. With three in flight, a swarm takes about a minute.
 - The seed is accepted but not deterministic. The run records one seed for all eight clips as a label only. To keep a take, keep the MP4.
 - Outputs expire after 24 hours; the app downloads each clip as soon as it finishes.
@@ -34,8 +34,8 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 ## How a run works
 
 1. `POST /api/runs` with the start image as a data URL, the scene note, length and quality.
-2. `startSwarm` validates, then calls `budget.approve(8 x per-clip estimate)` once. The returned approval commits the whole batch, each clip reserves from it (`reserve(estimate, batch)`), and `batch.close()` gives back what the run did not use, so a second swarm started meanwhile counts this one's queued clips. Above the confirm line the server answers 409 with `needsConfirm`, and the page asks before sending again with `confirmed: true`. Past the hard stop it refuses.
-3. The run folder `media/runs/<id>/` gets `start.jpg` and `run.json`. Eight clips run through `mapWithConcurrency(…, 3, …)`. Each takes a budget hold before submit and settles it with `usage.cost`. On failure the hold follows `hold.fail(err)`, which uses the shared client's `billingOutcome` (it reads the phase every `MischiefError` is tagged with): a 4xx at submit or a job that ended failed, cancelled or expired is free, so the hold is released; a 5xx or network error at submit, a poll timeout or a download error may have been billed, so the hold keeps the estimate and the clip says to check openrouter.ai/activity. The run total follows the same rule. The batch stops (`createBatchGuard`) on a 401, 402 or 403 at submit (bad key, no credits, no access), after 3 server errors in a row at submit, or after 5 submit failures that may have been billed: the clips not yet sent are marked "Not sent" and cost nothing. Clips already in flight still finish, so up to two more failures can land after the third. `seedance.ts` tags its own submit errors with the same phases.
+2. `startSwarm` validates the image, length and quality, then saves the run.
+3. The run folder `media/runs/<id>/` gets `start.jpg` and `run.json`. Eight clips run through `mapWithConcurrency(…, 3, …)`. Each records `usage.cost` when it finishes. On failure the shared client's `billingOutcome` decides the cost (it reads the phase every `MischiefError` is tagged with): a 4xx at submit or a job that ended failed, cancelled or expired is free, so the clip costs 0; a 5xx or network error at submit, a poll timeout or a download error may have been billed, so the run total counts the estimate and the clip says to check openrouter.ai/activity. The batch stops (`createBatchGuard`) on a 401, 402 or 403 at submit (bad key, no credits, no access), after 3 server errors in a row at submit, or after 5 submit failures that may have been billed: the clips not yet sent are marked "Not sent" and cost nothing. Clips already in flight still finish, so up to two more failures can land after the third. `seedance.ts` tags its own submit errors with the same phases.
 4. Each clip moves `queued -> generating -> done | failed`, and `run.json` is saved after every change. The page polls `GET /api/runs/:id` every 2 s.
 5. A failed clip is shown with its error and is never retried automatically. On startup the server marks anything an earlier process left queued or generating as failed (`recoverInterrupted`), so the page stops waiting and the run can be finished again.
 6. Starring (`POST /api/runs/:id/star`) only changes state. Only "Finish in Seedance" spends.
@@ -51,8 +51,8 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 
 - Every submit is a paid generation. Never retry a submit automatically.
 - Choosing is not doing: options and the star only change state; only the two labelled buttons spend, and both show the price.
-- Show the cost and wall time of every clip, the run total, and the session spend. The run total counts every job OpenRouter accepted, including ones that failed afterwards (estimate when no cost came back); rejected submits are free and left out.
-- Mock mode has no spend limits: it spends nothing, and the page shows what the run would have cost. A mock run can only be finished by a mock server, and a real run by a real one, so a button that says free never spends.
+- Show the cost and wall time of every clip and the run total. The run total counts every job OpenRouter accepted, including ones that failed afterwards (estimate when no cost came back); rejected submits are free and left out.
+- Mock mode is free, and the page shows what the run would have cost. A mock run can only be finished by a mock server, and a real run by a real one, so a button that says free never spends.
 - Only this machine's page may call the API: the server checks Host (stops DNS rebinding), refuses a POST whose Origin is another site, and takes only `application/json`, which a plain HTML form cannot send. Keep all three if you add a route that spends.
 - Runs this server started are served from memory; any other run (a CLI run still going) is re-read when its `run.json` changes. On startup the server settles runs left generating by a dead process, but skips any run whose `writerPid` is still alive. While another process is still writing a run, the app treats it as read-only (no star), since that process's next save would overwrite the change.
 - The key comes from `OPENROUTER_API_KEY` in `.env`. Mock mode needs no key.
@@ -61,7 +61,7 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 ## Extending
 
 - Different moves: edit `MOVES` in `src/app/moves.ts`. The grid, the contact sheet and the mock follow it. Keep each prompt about motion, not about what the picture shows.
-- More or fewer clips per run: pass `moves` to `startSwarm`. The spend check scales with the count.
+- More or fewer clips per run: pass `moves` to `startSwarm`. The price on the Run button scales with the count.
 - Another finisher: write a function with the `FinishFn` shape and pass it as `finish` in `createApp`.
 - Run `npm test` (offline: generate and fetch are faked) and `npm run typecheck` before pushing.
 
