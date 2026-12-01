@@ -347,3 +347,25 @@ test("a bad key stops the rest of the swarm instead of failing every clip the sa
     await cleanup();
   }
 });
+
+test("a second swarm started while the first is queued counts the first, so no approved clip is refused later", async () => {
+  const { store, cleanup } = await tempStore();
+  try {
+    const budget = createBudget({ confirmAboveUsd: 0.2 }); // two $0.12 swarms cross it together
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const generate = async (req: MischiefRequest): Promise<MischiefResult> => {
+      await gate;
+      return fakeGenerate().fn(req);
+    };
+    const first = await startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate });
+    // Before, this passed (only in-flight holds counted) and both swarms lost clips later.
+    await assert.rejects(startSwarm({ image: JPEG, mime: "image/jpeg" }, { store, budget, generate }), /not confirmed/);
+    release();
+    await first.done;
+    assert.equal(first.run.clips.filter((c) => c.status === "done").length, 8);
+    assert.equal(budget.committedUsd, 0); // the batch gave back nothing it had not used
+  } finally {
+    await cleanup();
+  }
+});

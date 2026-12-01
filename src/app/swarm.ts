@@ -20,6 +20,7 @@ import {
   type Duration,
   type MischiefRequest,
   type MischiefResult,
+  type Approval,
   type Reservation,
   type Resolution,
   DEFAULT_DURATION,
@@ -87,7 +88,8 @@ export async function startSwarm(input: SwarmInput, deps: SwarmDeps): Promise<{ 
   const moves = input.moves ?? MOVES;
   const perClip = estimateCostUsd(duration, resolution);
   // One check for the whole batch, so the user is asked once, before anything is billed.
-  await deps.budget.approve(estimateSwarmUsd(duration, resolution, moves.length));
+  // The approval commits the batch, so a second swarm started meanwhile counts this one's queued clips.
+  const batch = await deps.budget.approve(estimateSwarmUsd(duration, resolution, moves.length));
 
   const sceneNote = (input.sceneNote ?? "").trim().slice(0, 400);
   const run: Run = {
@@ -108,14 +110,20 @@ export async function startSwarm(input: SwarmInput, deps: SwarmDeps): Promise<{ 
     })),
     starred: null,
   };
-  await deps.store.create(run, input.image);
+  try {
+    await deps.store.create(run, input.image);
+  } catch (err) {
+    batch.close();
+    throw err;
+  }
   deps.onChange?.(run);
 
-  const done = generateClips(run, input.image, deps);
+  // Whatever the batch did not use (clips refused, or stopped early) goes back when it ends.
+  const done = generateClips(run, input.image, deps, batch).finally(() => batch.close());
   return { run, done };
 }
 
-async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Promise<Run> {
+async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps, batch: Approval): Promise<Run> {
   const generate = deps.generate ?? mischiefGenerate;
   const dir = deps.store.dir(run.id);
   const save = async () => {
@@ -135,7 +143,7 @@ async function generateClips(run: Run, image: Uint8Array, deps: SwarmDeps): Prom
     }
     let hold: Reservation;
     try {
-      hold = deps.budget.reserve(clip.estimatedCostUsd);
+      hold = deps.budget.reserve(clip.estimatedCostUsd, batch);
     } catch (err) {
       clip.status = "failed";
       clip.error = (err as Error).message;
@@ -216,8 +224,9 @@ export async function startFinish(run: Run, deps: FinishDeps): Promise<{ run: Ru
 
   const model = deps.model ?? seedanceModel();
   const estimate = estimateSeedanceUsd(model, SEEDANCE_DURATION, SEEDANCE_RESOLUTION);
-  await deps.budget.approve(estimate);
-  const hold = deps.budget.reserve(estimate);
+  const approval = await deps.budget.approve(estimate);
+  const hold = deps.budget.reserve(estimate, approval);
+  approval.close(); // one clip: the hold now carries the whole amount
 
   // Keep an earlier finish (its take and its charge) instead of replacing it.
   if (run.finish) run.pastFinishes = [...(run.pastFinishes ?? []), run.finish];

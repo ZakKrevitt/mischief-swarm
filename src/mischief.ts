@@ -149,6 +149,7 @@ export const DEFAULT_DURATION: Duration = 3;
 export const DEFAULT_RESOLUTION: Resolution = "480p";
 
 export function estimateCostUsd(duration: Duration = DEFAULT_DURATION, resolution: Resolution = DEFAULT_RESOLUTION): number {
+  validateRequest({ image: "-", prompt: "-", duration, resolution });
   return round(duration * PRICE_PER_SECOND_USD[resolution]);
 }
 
@@ -347,18 +348,35 @@ export interface Reservation {
   fail(err: unknown): "not_billed" | "may_be_billed";
 }
 
+/** A batch's approved spend. Clips reserve from it; close() gives back what the batch did not use. */
+export interface Approval {
+  /** Approved spend not yet reserved by a clip. */
+  readonly remainingUsd: number;
+  /** The batch is over (finished, cancelled or stopped early): return its unused spend. */
+  close(): void;
+}
+
 /**
  * A spend guard for kits that run many clips.
  *
  *   const budget = createBudget({ confirm: askUser });
- *   await budget.approve(clips.length * estimateCostUsd(5, "480p"));   // asks once above $5
- *   const hold = budget.reserve(estimate);                             // before each submit
+ *   const batch = await budget.approve(clips.length * estimateCostUsd(5, "480p"));  // asks once above $5
+ *   const hold = budget.reserve(estimate, batch);                                   // before each submit
  *   try { const r = await generate(req); hold.settle(r.costUsd); }
- *   catch (err) { hold.fail(err); throw err; }
+ *   catch (err) {
+ *     const job = resumableJob(err);
+ *     if (job) { const r = await resume(job); hold.settle(r.costUsd); }             // keep the hold open
+ *     // if resume() throws too, call hold.fail(thatError)
+ *     else { hold.fail(err); throw err; }
+ *   }
+ *   batch.close();                                                                  // when the batch ends
  *
+ * approve() commits the whole batch up front, so a second batch approved while the
+ * first is still queued sees both, and an approved clip is never refused later.
+ * The lines are checked against holds plus approved-but-unreserved commitments.
  * Once approve() is confirmed, the session is not asked again below the hard stop.
- * reserve() refuses anything past hardStopUsd, and refuses to cross confirmAboveUsd
- * unless approve() was confirmed first, so a kit cannot skip the question by accident.
+ * reserve() without an approval, or past what its approval has left, is checked
+ * against both lines, so a kit cannot skip the question by accident.
  */
 export function createBudget(opts: {
   confirmAboveUsd?: number;
@@ -367,28 +385,68 @@ export function createBudget(opts: {
 } = {}) {
   const confirmAbove = opts.confirmAboveUsd ?? 5;
   const hardStop = opts.hardStopUsd ?? 20;
-  let spent = 0;
+  let spent = 0; // holds: clips reserved, settled or kept
+  let committed = 0; // approved for batches, not yet reserved
   let confirmed = false;
+  const approvals = new WeakMap<Approval, { remaining: number }>();
+
+  const totalWith = (extraUsd: number, what: string): number => {
+    const total = round(spent + committed + extraUsd);
+    if (total > hardStop) {
+      throw new MischiefError(`${what} would take spend to $${total}, past the $${hardStop} hard stop.`);
+    }
+    return total;
+  };
+
   return {
-    /** Check a planned batch up front, so the user is asked once, not mid-run. */
-    async approve(plannedUsd: number): Promise<void> {
-      if (spent + plannedUsd > hardStop) {
-        throw new MischiefError(`Planned spend $${round(spent + plannedUsd)} is over the $${hardStop} hard stop.`);
-      }
-      if (!confirmed && spent + plannedUsd > confirmAbove) {
-        if (!opts.confirm || !(await opts.confirm(round(spent + plannedUsd)))) {
-          throw new MischiefError(`Planned spend $${round(spent + plannedUsd)} is over $${confirmAbove} and was not confirmed.`);
+    /**
+     * Approve a planned batch up front, so the user is asked once, not mid-run.
+     * The amount is committed before confirm() is awaited, so overlapping batches
+     * are counted together. Call close() on the result when the batch ends.
+     */
+    async approve(plannedUsd: number): Promise<Approval> {
+      checkAmount(plannedUsd, "approve()");
+      const total = totalWith(plannedUsd, "This batch");
+      const state = { remaining: round(plannedUsd) };
+      committed = round(committed + state.remaining);
+      if (!confirmed && total > confirmAbove) {
+        let ok = false;
+        try {
+          ok = Boolean(opts.confirm && (await opts.confirm(total)));
+        } finally {
+          if (!ok) committed = round(committed - state.remaining);
         }
+        if (!ok) throw new MischiefError(`Planned spend $${total} is over $${confirmAbove} and was not confirmed.`);
         confirmed = true;
       }
+      const approval: Approval = {
+        get remainingUsd() {
+          return state.remaining;
+        },
+        close() {
+          committed = round(committed - state.remaining);
+          state.remaining = 0;
+        },
+      };
+      approvals.set(approval, state);
+      return approval;
     },
-    /** Hold the estimate for one clip before submitting it. */
-    reserve(estimateUsd: number): Reservation {
-      if (spent + estimateUsd > hardStop) {
-        throw new MischiefError(`Stopping: the next clip would take spend past the $${hardStop} hard stop.`);
+
+    /** Hold the estimate for one clip before submitting it, drawing first from its batch's approval. */
+    reserve(estimateUsd: number, approval?: Approval): Reservation {
+      checkAmount(estimateUsd, "reserve()");
+      const state = approval ? approvals.get(approval) : undefined;
+      const covered = state ? Math.min(state.remaining, estimateUsd) : 0;
+      const extra = round(estimateUsd - covered);
+      if (extra > 0) {
+        const total = totalWith(extra, "The next clip");
+        if (!confirmed && total > confirmAbove) {
+          throw new MischiefError(`Stopping: the next clip would take spend past $${confirmAbove}. Call approve() with the planned total first.`);
+        }
       }
-      if (!confirmed && spent + estimateUsd > confirmAbove) {
-        throw new MischiefError(`Stopping: the next clip would take spend past $${confirmAbove}. Call approve() with the planned total first.`);
+      if (state) {
+        state.remaining = round(state.remaining - covered);
+        committed = round(committed - covered);
       }
       spent = round(spent + estimateUsd);
       let open = true;
@@ -398,7 +456,10 @@ export function createBudget(opts: {
         spent = round(spent - estimateUsd + actualUsd);
       };
       return {
-        settle: (actualUsd) => close(actualUsd ?? estimateUsd),
+        settle: (actualUsd) => {
+          if (actualUsd !== null) checkAmount(actualUsd, "settle()");
+          close(actualUsd ?? estimateUsd);
+        },
         release: () => close(0),
         fail: (err) => {
           const outcome = billingOutcome(err);
@@ -407,8 +468,14 @@ export function createBudget(opts: {
         },
       };
     },
+
+    /** Holds only: what clips have cost, or may have cost, so far. */
     get spentUsd() {
       return spent;
+    },
+    /** Approved for batches but not yet reserved by a clip. */
+    get committedUsd() {
+      return committed;
     },
   };
 }
@@ -551,6 +618,13 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(signal.reason);
     }, { once: true });
   });
+}
+
+/** Budget amounts must be finite and not negative: NaN would turn every comparison off, a negative amount would raise the lines. */
+function checkAmount(usd: number, where: string): void {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) {
+    throw new MischiefError(`${where} needs a finite amount of $0 or more, got ${usd}.`);
+  }
 }
 
 function round(usd: number): number {
