@@ -51,7 +51,7 @@ The full table with sources is in [mischief-template's AGENTS.md](https://github
 
 - Every submit is a paid generation. Never retry a submit automatically.
 - Choosing is not doing: options and the star only change state; only the two labelled buttons spend, and both show the price.
-- Show the cost and wall time of every clip and the run total. The run total counts every job OpenRouter accepted, including ones that failed afterwards (estimate when no cost came back); rejected submits are free and left out.
+- Show the cost and wall time of every clip and the run total. The run total counts completed jobs and failures that may have been billed (an estimate when no cost came back). Rejected submits and jobs that ended failed, cancelled or expired before completion count as free; completed jobs whose downloads expired keep their billed cost.
 - Mock mode is free, and the page shows what the run would have cost. A mock run can only be finished by a mock server, and a real run by a real one, so a button that says free never spends.
 - Only this machine's page may call the API: the server checks Host (stops DNS rebinding), refuses a POST whose Origin is another site, and takes only `application/json`, which a plain HTML form cannot send. Keep all three if you add a route that spends.
 - Runs this server started are served from memory; any other run (a CLI run still going) is re-read when its `run.json` changes. On startup the server settles runs left generating by a dead process, but skips any run whose `writerPid` is still alive. While another process is still writing a run, the app treats it as read-only (no star), since that process's next save would overwrite the change.
