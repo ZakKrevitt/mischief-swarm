@@ -87,7 +87,6 @@ samples/                  start image and scene note
 media/                    published results; media/runs/ holds your own runs (git-ignored)
 AGENTS.md                 for coding agents: API facts, flow, rules, how to extend
 PROMPT.md                 the Copy for AI prompt
-DESIGN.md                 the page's design brief and screen spec
 ```
 
 ## Keys
